@@ -1,0 +1,24 @@
+{
+  "variants": {
+    "prototype": {
+      "current_version": "0.0.1",
+      "version_history": [
+        {
+          "version": "0.0.1",
+          "timestamp": "2026-07-25T00:03:00+05:30",
+          "description": "Initial version — per-variant version tracking introduced"
+        }
+      ]
+    },
+    "rev1": {
+      "current_version": "0.0.1",
+      "version_history": [
+        {
+          "version": "0.0.1",
+          "timestamp": "2026-07-25T00:03:00+05:30",
+          "description": "Initial version — per-variant version tracking introduced"
+        }
+      ]
+    }
+  }
+}

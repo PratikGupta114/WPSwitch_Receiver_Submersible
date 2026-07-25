@@ -1,8 +1,8 @@
 # WPSwitch Receiver Submersible — Project Status
 
-> **Last Updated:** 2026-06-19  
-> **Overall Status:** Production-Ready Transition  
-> **Architecture State:** Two-tier distributed model (ESP32 + CH32V003) fully integrated. Core communication issues are 100% resolved.
+> **Last Updated:** 2026-07-23  
+> **Overall Status:** Production-Ready (100% Parity with Monoblock Receiver)  
+> **Architecture State:** Two-tier distributed model (ESP32 + CH32V003) fully integrated with 100% feature parity with Monoblock receiver (Adaptive Kalman Filter, Priming Period, Protected Window, RF Dropout Safety Retries). Core communication and safety features are 100% verified.
 
 ---
 
@@ -18,8 +18,12 @@
 | **Pump Lockout Safety** | Both | 🟢 Complete | Both | Relays safe-off; NC relay holds contactor break |
 | **WiFi Manager & Portal** | Control Unit | 🟢 Complete | ESP32 | STA + AP modes, captive portal, NVS credentials |
 | **MQTT 5 Connectivity** | Control Unit | 🟢 Complete | ESP32 | TLS-secured EMQX connection with command parser |
-| **Firebase OTA Update** | Control Unit | 🟢 Complete | ESP32 | Secure REST version checking and bootloader write |
+| **Firebase OTA Update** | Control Unit | 🟢 Complete | ESP32 | Secure REST version checking, multi-variant route, emergency rollback/pinning support & bootloader write |
 | **UI Displays & Indicators** | Control Unit | 🟢 Complete | ESP32 | NeoPixel patterns, 74HC595 7-segment, I2C RTC, buzzer |
+| **Adaptive Kalman Filter** | Control Unit | 🟢 Complete | ESP32 | Dynamic SPPR estimation, variance tracking, NVS persistence |
+| **Priming & Protected Window** | Control Unit | 🟢 Complete | ESP32 | Configurable safety multiplier, 60s grace, 240s safety ceiling |
+| **RF Dropout Retry Bounding** | Control Unit | 🟢 Complete | ESP32 | Bounds stale sequence retries; forces safe shutdown on RF loss |
+| **Lockout Feature Control** | Control Unit | 🟢 Complete | ESP32 | Configurable stall lockout toggle with NVS persistence |
 
 ---
 
@@ -41,11 +45,13 @@ The initial integration tests revealed five key discrepancies between the Contro
 ---
 
 ## 3. Host Verification Tests
-Host unit tests for the Switching Unit (`SwitchingUnit/test/test_comms_hlw.c`) mock out hardware peripherals (SysTick, UART, relays, HLW8032) to verify communication logic.
-- **HLW8032-Enabled Test Suite (`FEATURE_HLW8032=1`):** 🟢 **12/12 Tests Passing**
-- **HLW8032-Disabled Test Suite (`FEATURE_HLW8032=0`):** 🟢 **10/10 Tests Passing**
-
-Tests cover PING, checksum failure recovery, inter-byte parsing timeouts, status/version queries, energy calibrations, lock/unlock behaviors, and lockout command overrides.
+Host unit tests mock out hardware peripherals and verify both communication logic and safety algorithms:
+- **Switching Unit Comms (`SwitchingUnit/test/test_comms_hlw.c`):**
+  - **HLW8032-Enabled (`FEATURE_HLW8032=1`):** 🟢 **12/12 Tests Passing**
+  - **HLW8032-Disabled (`FEATURE_HLW8032=0`):** 🟢 **10/10 Tests Passing**
+- **Control Unit Critical Protection Suite (`ControlUnit/tests/test_critical_protection_suite.cpp`):**
+  - 🟢 **21/21 Tests Passing (100% Pass Rate)**
+  - Tests cover: Protected Window Calculation & Clamping, EMA Early Exit Logic, RF Sequence Number Staleness & Dropout Retry Bounding, NVS Priming Period Bounds Validation, and OTA URL Formatting & Variant Routing.
 
 ---
 

@@ -313,21 +313,21 @@ void otaTask(void *params)
             otaManager->abortOTA("Failed to read current firmware version");
             continue;
         }
-        if (currentVersionNumber >= latestVersionNumber)
+        if (currentVersionNumber == latestVersionNumber)
         {
-            ESP_LOGI(TAG, "Firmware up to date ! Current version : (%s) = latest version : (%s)",
+            ESP_LOGI(TAG, "Firmware up to date ! Current version : (%s) matches target version : (%s)",
                      currentVersionName ? currentVersionName : "UNKNOWN",
                      latestVersionName ? latestVersionName : "UNKNOWN");
             if (latestVersionName != NULL)
                 free(latestVersionName);
             if (currentVersionName != NULL)
                 free(currentVersionName);
-            otaManager->abortOTA("Firmware already up to date");
+            otaManager->abortOTA("Firmware matches target version");
             continue;
         }
         else
         {
-            ESP_LOGW(TAG, "Update Required ! Current version : (%s) = latest version : (%s)",
+            ESP_LOGW(TAG, "Version mismatch! Current version : (%s) != target version : (%s). Triggering OTA update.",
                      currentVersionName ? currentVersionName : "UNKNOWN",
                      latestVersionName ? latestVersionName : "UNKNOWN");
             // Store the new version name in the manager for event publishing

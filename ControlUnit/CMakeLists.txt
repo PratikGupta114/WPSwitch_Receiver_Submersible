@@ -2,7 +2,13 @@
 # CMakeLists in this exact order for cmake to work correctly
 cmake_minimum_required(VERSION 3.22)
 
-set(PROJECT_VER "1.0.0")
+# Version is injected by build.sh via -DPROJECT_VER_OVERRIDE=x.y.z
+# See firmware_versions.json for per-variant version tracking
+if(DEFINED PROJECT_VER_OVERRIDE)
+    set(PROJECT_VER "${PROJECT_VER_OVERRIDE}")
+else()
+    set(PROJECT_VER "0.0.0-dev")
+endif()
 
 if(DEFINED ENV{BOARD_VARIANT})
     set(VARIANT $ENV{BOARD_VARIANT})

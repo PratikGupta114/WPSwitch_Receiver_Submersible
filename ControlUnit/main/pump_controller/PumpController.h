@@ -168,7 +168,6 @@ private:
     NVSManager &nvsManager;
 
     TimerHandle_t pumpMonitoringTimer;
-    uint8_t consecutiveLowIncrementChecks;
 
     bool manualPumpRestartRequired;
     TimerHandle_t manualLockoutTimer; // For timed auto-reset
@@ -216,22 +215,24 @@ private:
 
     // For the new stall detection logic
     PumpMonitoringState monitoringState;
-    uint8_t stall_confirmation_count;
     int64_t stall_check_start_timestamp;
     int64_t gracePeriodEndTimestamp;
     uint8_t initialWaterLevelForStallCheck;
     uint8_t stallCheckReadings[3];
-    uint64_t stallCheckSequenceNumbers[3];
-    uint64_t initialStallCheckSeqNum;
     uint8_t stallCheckReadingsCount;
+
+    // Priming time tracking (per-cycle)
+    bool    primingTimeRecorded;
     int64_t firstRiseTimestamp;
-    bool primingTimeRecorded;
+
+    // Sequence number tracking for RF staleness detection (STALL_SUSPECTED)
+    uint64_t stallCheckSequenceNumbers[3];    // SeqNum for each confirmation reading
+    uint64_t initialStallCheckSeqNum;         // SeqNum at STALL_SUSPECTED entry
+    uint8_t  stallConfirmRetries;             // Number of confirmation restarts due to stale data
+    static constexpr uint8_t STALL_CONFIRM_MAX_RETRIES = 1; // Max confirmation restarts for stale data
 
     // EMA smoothing variables for water level
     float ema_water_level;
-    float previous_ema_water_level;
-    float fast_check_start_level;
-    uint8_t consecutiveNoWaterRiseChecks;
 
     // EMA smoothing factor (alpha)
     static constexpr float EMA_ALPHA = 0.3f;

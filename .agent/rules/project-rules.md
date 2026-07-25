@@ -11,10 +11,10 @@ This rule file applies to the **entire** `WPSwitch_Receiver_Submersible` reposit
 
 ## Rule 1 — Read Before You Write
 
-Before making **any** code or configuration change in either sub-project, the agent **must** read and understand the following two documents located at the repository root:
+Before making **any** code or configuration change in either sub-project, the agent **must** read and understand the following two documents located in the `docs` folder:
 
-1. **`ProjectOverview.md`** — High-level description of both projects, their relationship, architecture, and the inter-unit communication protocol.
-2. **`ProjectStatus.md`** — Current state of the project: what is complete, what is in progress, and what open issues exist.
+1. **`docs/ProjectOverview.md`** — High-level description of both projects, their relationship, architecture, and the inter-unit communication protocol.
+2. **`docs/ProjectStatus.md`** — Current state of the project: what is complete, what is in progress, and what open issues exist.
 
 These documents provide the authoritative context needed to make informed changes. Skipping this step risks introducing contradictions or regressions.
 
@@ -50,8 +50,8 @@ After making a **major architectural change**, the agent **must** update the fol
 - Changes to build system configuration (new build environments, new dependencies)
 
 ### Documents to update:
-1. **Repository root `ProjectOverview.md`** (`WPSwitch_Receiver_Submersible/ProjectOverview.md`) — Update the high-level architecture, protocol, or feature description as needed.
-2. **Repository root `ProjectStatus.md`** (`WPSwitch_Receiver_Submersible/ProjectStatus.md`) — Update the project status, mark items as completed, add new in-progress items.
+1. **Repository `ProjectOverview.md`** (`docs/ProjectOverview.md`) — Update the high-level architecture, protocol, or feature description as needed.
+2. **Repository `ProjectStatus.md`** (`docs/ProjectStatus.md`) — Update the project status, mark items as completed, add new in-progress items.
 3. **Individual sub-project `ProjectOverview.md`** files:
    - `ControlUnit/ProjectOverview.md` — If the change affects the Control Unit.
    - `SwitchingUnit/ProjectOverview.md` — If the change affects the Switching Unit.

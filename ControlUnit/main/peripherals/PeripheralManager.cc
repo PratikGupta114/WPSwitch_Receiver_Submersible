@@ -232,16 +232,21 @@ void PeripheralManager::initPeripherals(SwitchingUnitManager* switchingUnitManag
     ESP_ERROR_CHECK(gpio_config(&toggleButtonGpioConfiguration));
 
     // Config Mode Button (GPIO34 input only, no pull-ups/downs)
+    // Disabled interrupt temporarily for devkit testing to avoid floating pin noise.
     gpio_config_t configButtonGpioConfiguration = {
         .pin_bit_mask = ((1ULL << CONFIG_MODE_BUTTON_INPUT)),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_ANYEDGE,
+        .intr_type = GPIO_INTR_DISABLE,
     };
     ESP_ERROR_CHECK(gpio_config(&configButtonGpioConfiguration));
 
-    ESP_ERROR_CHECK(gpio_install_isr_service(0));
+    // Install GPIO ISR service (ignore if already installed)
+    esp_err_t isr_err = gpio_install_isr_service(0);
+    if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
+        ESP_ERROR_CHECK(isr_err);
+    }
     ESP_ERROR_CHECK(gpio_isr_handler_add(MOTOR_TOGGLE_BUTTON_INPUT_PIN, motor_toggle_button_isr_handler, NULL));
     ESP_ERROR_CHECK(gpio_isr_handler_add(CONFIG_MODE_BUTTON_INPUT, config_button_isr_handler, NULL));
 

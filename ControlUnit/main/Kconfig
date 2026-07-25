@@ -250,7 +250,7 @@ menu "WPSwitch Receiver Configuration"
     menu "MQTT Configuration"
         config MQTT_BROKER_URL
             string "MQTT Broker URL (Production)"
-            default "mqtts://k01b8b84.ala.asia-southeast1.emqxsl.com"
+            default "mqtts://c3ac8281.ala.asia-southeast1.emqxsl.com"
             help
                 URL of the MQTT broker to connect to for production.
                 Use mqtts:// for TLS secured connections or mqtt:// for unsecured.
@@ -378,25 +378,25 @@ menu "WPSwitch Receiver Configuration"
     menu "OTA Update Configuration"
         config OTA_VERSION_CHECK_URL
             string "OTA Version Check API URL (Production)"
-            default "https://us-central1-water-level-analyzer.cloudfunctions.net/ota/firmwareData/latest"
+            default "https://asia-south1-water-level-analyzer.cloudfunctions.net/ota/firmwareData/latest"
             help
                 URL for checking the latest firmware version in production.
                 
         config OTA_FIRMWARE_DOWNLOAD_URL
             string "OTA Firmware Download URL (Production)"
-            default "https://us-central1-water-level-analyzer.cloudfunctions.net/ota/firmware.bin"
+            default "https://asia-south1-water-level-analyzer.cloudfunctions.net/ota/firmware.bin"
             help
                 URL for downloading the firmware binary in production.
                 
         config OTA_VERSION_CHECK_URL_DEV
             string "OTA Version Check API URL (Development)"
-            default "http://192.168.0.171:5001/water-level-analyzer/us-central1/ota/firmwareData/latest"
+            default "http://192.168.0.171:5001/water-level-analyzer/asia-south1/ota/firmwareData/latest"
             help
                 URL for checking the latest firmware version in development.
                 
         config OTA_FIRMWARE_DOWNLOAD_URL_DEV
             string "OTA Firmware Download URL (Development)"
-            default "http://192.168.0.171:5001/water-level-analyzer/us-central1/ota/firmware.bin"
+            default "http://192.168.0.171:5001/water-level-analyzer/asia-south1/ota/firmware.bin"
             help
                 URL for downloading the firmware binary in development.
                 
@@ -534,6 +534,17 @@ menu "WPSwitch Receiver Configuration"
                 (priming period + grace period). Prevents indefinite dry
                 running even with a miscalibrated priming period.
                 Worst-case dry-run time = this value + 45s (confirmation).
+
+        config PUMP_STALL_CONFIRM_SPACING_SEC
+            int "Stall Confirmation Check Spacing (seconds)"
+            range 10 60
+            default 15
+            help
+                Time spacing between confirmation readings in STALL_SUSPECTED
+                state. Must be >= typical SPPR (seconds per percent rise) to
+                allow water level to increase between readings. Three readings
+                are taken, so total confirmation window = 3 * this value.
+                Default 15s gives a 45-second confirmation window.
     endmenu
 
     menu "WiFi Configuration"
@@ -656,25 +667,25 @@ menu "WPSwitch Receiver Configuration"
             config SNTP_TIME_SYNC_TASK_STACK_DEPTH
                 int "SNTP Task Stack Depth"
                 range 2048 8192
-                default 2560
+                default 3584
                 help
                     Stack depth for SNTP time synchronization task.
-                    Optimized from 4096 to 2560 bytes based on measured high water marks.
+                    Increased to 3584 bytes for safe HWM headroom (>1000 bytes).
                     
             config SNTP_TIME_SYNC_TASK_PRIORITY
                 int "SNTP Task Priority"
-                range 1 25
-                default 25
+                range 1 24
+                default 10
                 help
                     Priority level for SNTP time synchronization task.
                     
             config SNTP_TIME_SYNC_INTERVAL
                 int "SNTP Sync Interval (milliseconds)"
-                range 60000 3600000
-                default 195000
+                range 60000 14400000
+                default 3600000
                 help
                     Interval between SNTP synchronization attempts in milliseconds.
-                    Default is 3 minutes 15 seconds (195000 ms).
+                    Default is 1 hour (3600000 ms).
                     
             config SNTP_TIME_SYNC_RETRY_INTERVAL
                 int "SNTP Sync Retry Interval (milliseconds)"

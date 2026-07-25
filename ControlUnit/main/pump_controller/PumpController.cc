@@ -47,7 +47,6 @@ PumpController::PumpController(PeripheralManager &peripheralManager,
       app_event_group(event_group),
       nvsManager(nvsManager),
       pumpMonitoringTimer(NULL),
-      consecutiveLowIncrementChecks(0),
       manualPumpRestartRequired(false),
       manualLockoutTimer(NULL),
       isLockoutTimerActive(false),
@@ -65,19 +64,20 @@ PumpController::PumpController(PeripheralManager &peripheralManager,
       lastWaterLevelForStallCheck(0),
       lastLevelChangeTimestamp(0),
       monitoringState(IDLE),
-      stall_confirmation_count(0),
       stall_check_start_timestamp(0),
       gracePeriodEndTimestamp(0),
       initialWaterLevelForStallCheck(0),
       stallCheckReadingsCount(0),
-      firstRiseTimestamp(0),
       primingTimeRecorded(false),
+      firstRiseTimestamp(0),
+      initialStallCheckSeqNum(0),
+      stallConfirmRetries(0),
       ema_water_level(0.0f),
-      previous_ema_water_level(0.0f),
-      fast_check_start_level(0.0f),
-      consecutiveNoWaterRiseChecks(0),
       pumpWorkerTaskHandle(NULL)
 {
+    memset(stallCheckReadings, 0, sizeof(stallCheckReadings));
+    memset(stallCheckSequenceNumbers, 0, sizeof(stallCheckSequenceNumbers));
+
     // CRITICAL FIX: Set log level to INFO for PumpController TAG
     // Something is setting it to ERROR, so we override it here
     esp_log_level_set(TAG, ESP_LOG_INFO);
@@ -369,8 +369,8 @@ void PumpController::processStallDetection()
 
                 monitoringState = STALL_SUSPECTED;
                 stall_check_start_timestamp = esp_timer_get_time();
-                stall_confirmation_count = 0;
                 stallCheckReadingsCount = 0;
+                stallConfirmRetries = 0;
                 initialWaterLevelForStallCheck = currentWaterLevel;
                 initialStallCheckSeqNum = currentSequenceNumber;
             }
@@ -444,8 +444,8 @@ void PumpController::processStallDetection()
                 ESP_LOGW(TAG, "  Transitioning to STALL_SUSPECTED state for confirmation");
                 monitoringState = STALL_SUSPECTED;
                 stall_check_start_timestamp = esp_timer_get_time();
-                stall_confirmation_count = 0;
                 stallCheckReadingsCount = 0;
+                stallConfirmRetries = 0;
                 // Store initial water level and sequence number for comparison
                 initialWaterLevelForStallCheck = currentWaterLevel;
                 initialStallCheckSeqNum = currentSequenceNumber;
@@ -454,11 +454,12 @@ void PumpController::processStallDetection()
         }
         case STALL_SUSPECTED:
         {
-            // Take water level readings over a short period (15 seconds)
+            // Take water level readings over a period decoupled from the timer tick rate
             int64_t timeInStallSuspectedState = (esp_timer_get_time() - stall_check_start_timestamp) / 1000000;
 
-            // Take a reading every 5 seconds, up to 3 readings
-            if (timeInStallSuspectedState >= (stallCheckReadingsCount + 1) * 5 && stallCheckReadingsCount < 3)
+            // Take a reading every CONFIG_PUMP_STALL_CONFIRM_SPACING_SEC seconds, up to 3 readings
+            if (timeInStallSuspectedState >= (stallCheckReadingsCount + 1) * CONFIG_PUMP_STALL_CONFIRM_SPACING_SEC 
+                && stallCheckReadingsCount < 3)
             {
                 // Store the reading and sequence number
                 stallCheckReadings[stallCheckReadingsCount] = currentWaterLevel;
@@ -470,8 +471,8 @@ void PumpController::processStallDetection()
                          (int)currentWaterLevel - (int)initialWaterLevelForStallCheck);
             }
 
-            // After 15 seconds (3 readings), make a decision
-            if (timeInStallSuspectedState >= 15 && stallCheckReadingsCount >= 3)
+            // After 3 * CONFIG_PUMP_STALL_CONFIRM_SPACING_SEC seconds, make a decision
+            if (timeInStallSuspectedState >= 3 * CONFIG_PUMP_STALL_CONFIRM_SPACING_SEC && stallCheckReadingsCount >= 3)
             {
                 // Count how many readings showed an increase compared to the initial level, excluding stale packets
                 uint8_t validReadings = 0;
@@ -497,9 +498,23 @@ void PumpController::processStallDetection()
 
                 if (validReadings < 2)
                 {
-                    ESP_LOGW(TAG, "Stall Confirmation: Only %d/3 fresh readings (RF dropout). Restarting confirmation check.", validReadings);
-                    stall_check_start_timestamp = esp_timer_get_time();
-                    stallCheckReadingsCount = 0;
+                    // Insufficient fresh data - RF dropout suspected
+                    if (stallConfirmRetries < STALL_CONFIRM_MAX_RETRIES)
+                    {
+                        stallConfirmRetries++;
+                        ESP_LOGW(TAG, "Stall Confirmation: Only %d/3 fresh readings. Restarting confirmation (retry %d/%d)",
+                                 validReadings, stallConfirmRetries, STALL_CONFIRM_MAX_RETRIES);
+                        stall_check_start_timestamp = esp_timer_get_time();
+                        stallCheckReadingsCount = 0;
+                    }
+                    else
+                    {
+                        // Max retries exhausted - force stall for safety
+                        ESP_LOGE(TAG, "Stall Confirmation: FORCED after %d retries with insufficient fresh data. TURNING OFF PUMP!",
+                                 stallConfirmRetries);
+                        setManualPumpRestartRequired(true);
+                        turnWaterPumpOff(getCurrentTimestampMillis(), PUMP_STOP_REASON_STALL_DETECTED);
+                    }
                 }
                 else if (increaseCount * 2 >= validReadings)
                 {
@@ -640,9 +655,31 @@ void PumpController::turnWaterPumpOn(uint64_t currentTimestamp, PumpStartReason 
         ESP_LOGW(TAG, "Pump Start: Could not get water level, using default 0%%");
     }
 
-        consecutiveLowIncrementChecks = 0;
-        consecutiveNoWaterRiseChecks = 0;
-        fast_check_start_level = 0.0f;
+        // Load priming period from NVS
+        float primingPeriodSeconds = 0.0f;
+        nvsManager.getPrimingPeriodSeconds(primingPeriodSeconds);
+        
+        float effectivePriming = primingPeriodSeconds * (CONFIG_PUMP_PRIMING_SAFETY_MULTIPLIER / 10.0f);
+        
+        float protectedWindow;
+        if (pumpStartWaterLevel == 0)
+        {
+            protectedWindow = effectivePriming + CONFIG_PUMP_STALL_GRACE_PERIOD_SEC;
+        }
+        else
+        {
+            protectedWindow = effectivePriming;
+        }
+
+        // Clamp total window to safety ceiling
+        if (protectedWindow > CONFIG_PUMP_MAX_PROTECTED_WINDOW_SEC)
+        {
+            protectedWindow = CONFIG_PUMP_MAX_PROTECTED_WINDOW_SEC;
+        }
+
+        // Initialize per-cycle priming time tracker (both modes)
+        primingTimeRecorded = false;
+        firstRiseTimestamp = 0;
 
         // DECOUPLED ARCHITECTURE: Initialize Kalman filter ALWAYS (independent of stall detection)
         // This provides SPPR context for both normal and calibration modes
@@ -683,14 +720,12 @@ void PumpController::turnWaterPumpOn(uint64_t currentTimestamp, PumpStartReason 
         {
             ESP_LOGI(TAG, "=== CALIBRATION MODE ACTIVE ===");
             ESP_LOGI(TAG, "  Stall detection: DISABLED");
-            ESP_LOGI(TAG, "  Monitoring state: IDLE (no monitoring)");
+            ESP_LOGI(TAG, "  Priming time measurement: ENABLED");
             ESP_LOGI(TAG, "  SPPR calculation: ENABLED (adaptive Kalman filter)");
             ESP_LOGI(TAG, "  Assumption: Sufficient water supply available");
-            ESP_LOGI(TAG, "  Purpose: Measure SPPR without stall detection interference");
-            ESP_LOGI(TAG, "  Pump will run until water level reaches stop threshold");
+            ESP_LOGI(TAG, "  Purpose: Measure SPPR and Priming Time");
             
             monitoringState = IDLE; // No monitoring in calibration mode
-            pumpMonitoringTimer = NULL; // No timer needed
         }
         else
         {
@@ -698,46 +733,18 @@ void PumpController::turnWaterPumpOn(uint64_t currentTimestamp, PumpStartReason 
             ESP_LOGI(TAG, "  Stall detection: ENABLED");
             ESP_LOGI(TAG, "  SPPR calculation: ENABLED (adaptive Kalman filter)");
             
-            // Load priming period from NVS
-            float primingPeriodSeconds = 0.0f;
-            nvsManager.getPrimingPeriodSeconds(primingPeriodSeconds);
-            
-            float effectivePriming = primingPeriodSeconds * (CONFIG_PUMP_PRIMING_SAFETY_MULTIPLIER / 10.0f);
-            
-            float protectedWindow;
-            if (pumpStartWaterLevel == 0)
-            {
-                protectedWindow = effectivePriming + CONFIG_PUMP_STALL_GRACE_PERIOD_SEC;
-            }
-            else
-            {
-                protectedWindow = effectivePriming;
-            }
-
-            // Clamp total window to safety ceiling
-            if (protectedWindow > CONFIG_PUMP_MAX_PROTECTED_WINDOW_SEC)
-            {
-                protectedWindow = CONFIG_PUMP_MAX_PROTECTED_WINDOW_SEC;
-            }
-
-            firstRiseTimestamp = 0;
-            primingTimeRecorded = false;
-
-            // Set grace period end timestamp based on protected window
-            if (pumpStartWaterLevel == 0 || effectivePriming > 0.0f)
+            if (protectedWindow > 0)
             {
                 monitoringState = GRACE_PERIOD;
-                gracePeriodEndTimestamp = esp_timer_get_time() + (int64_t)(protectedWindow * 1000000.0f);
-                ema_water_level = 0.0f;
-                previous_ema_water_level = 0.0f;
-                ESP_LOGI(TAG, "  Monitoring: GRACE_PERIOD / Protected Window (%.1f seconds)", protectedWindow);
+                gracePeriodEndTimestamp = esp_timer_get_time() + ((int64_t)protectedWindow * 1000000LL);
+                ema_water_level = (pumpStartWaterLevel == 0) ? 0.0f : (float)pumpStartWaterLevel;
+                ESP_LOGI(TAG, "  Monitoring: GRACE_PERIOD (%.0f seconds)", protectedWindow);
             }
             else
             {
                 monitoringState = MONITORING;
                 ema_water_level = pumpStartWaterLevel;
-                previous_ema_water_level = pumpStartWaterLevel;
-                ESP_LOGI(TAG, "  Monitoring: ACTIVE");
+                ESP_LOGI(TAG, "  Monitoring: ACTIVE (no priming period - run calibration)");
             }
             
             // Log the initial stall detection threshold
@@ -760,37 +767,37 @@ void PumpController::turnWaterPumpOn(uint64_t currentTimestamp, PumpStartReason 
             lastLevelChangeTimestamp = esp_timer_get_time();
             ESP_LOGI(TAG, "  Stall Detection: Initialized (level=%d, timestamp=%lld)", 
                      lastWaterLevelForStallCheck, lastLevelChangeTimestamp);
+        }
 
-            // Create and start monitoring timer
-            if (pumpMonitoringTimer != NULL)
-            { // Delete existing timer if any
-                xTimerDelete(pumpMonitoringTimer, portMAX_DELAY);
-            }
+        // Create and start monitoring timer (BOTH calibration and normal modes)
+        if (pumpMonitoringTimer != NULL)
+        { // Delete existing timer if any
+            xTimerDelete(pumpMonitoringTimer, portMAX_DELAY);
+        }
 
-            pumpMonitoringTimer = xTimerCreate(
-                "pumpStallTimer",
-                pdMS_TO_TICKS(CONFIG_PUMP_IMMEDIATE_STALL_CHECK_INTERVAL_MS),
-                pdTRUE, // Auto-reload timer
-                this,   // Pass PumpController instance as Timer ID
-                pumpMonitoringTimerCallback);
+        pumpMonitoringTimer = xTimerCreate(
+            "pumpStallTimer",
+            pdMS_TO_TICKS(CONFIG_PUMP_IMMEDIATE_STALL_CHECK_INTERVAL_MS),
+            pdTRUE, // Auto-reload timer
+            this,   // Pass PumpController instance as Timer ID
+            pumpMonitoringTimerCallback);
 
-            if (pumpMonitoringTimer != NULL)
+        if (pumpMonitoringTimer != NULL)
+        {
+            if (xTimerStart(pumpMonitoringTimer, portMAX_DELAY) == pdPASS)
             {
-                if (xTimerStart(pumpMonitoringTimer, portMAX_DELAY) == pdPASS)
-                {
-                    ESP_LOGI(TAG, "  Pump Monitoring Timer: Created and Started");
-                }
-                else
-                {
-                    ESP_LOGE(TAG, "  Pump Monitoring Timer: Failed to start");
-                    xTimerDelete(pumpMonitoringTimer, portMAX_DELAY);
-                    pumpMonitoringTimer = NULL;
-                }
+                ESP_LOGI(TAG, "  Pump Monitoring Timer: Created and Started");
             }
             else
             {
-                ESP_LOGE(TAG, "  Pump Monitoring Timer: Failed to create");
+                ESP_LOGE(TAG, "  Pump Monitoring Timer: Failed to start");
+                xTimerDelete(pumpMonitoringTimer, portMAX_DELAY);
+                pumpMonitoringTimer = NULL;
             }
+        }
+        else
+        {
+            ESP_LOGE(TAG, "  Pump Monitoring Timer: Failed to create");
         }
 
         if (publishEventCallback)
@@ -902,7 +909,6 @@ void PumpController::turnWaterPumpOff(uint64_t currentTimestamp, PumpStopReason 
             pumpMonitoringTimer = NULL;
             ESP_LOGI(TAG, "pumpMonitoringTimer stopped and deleted.");
         }
-        consecutiveLowIncrementChecks = 0; // Reset counter
 
         // Check if lockout timer should be started for manual operations
         if (reason == PUMP_STOP_REASON_MANUAL || reason == PUMP_STOP_REASON_REMOTE_COMMAND)
@@ -1727,13 +1733,10 @@ void PumpController::syncPumpOnState(uint64_t currentTimestamp, PumpStartReason 
         ESP_LOGW(TAG, "Sync: Could not get current water level, using default values");
     }
 
-    // Initialize stall detection variables - Added two-tiered stall detection state machine
-    consecutiveLowIncrementChecks = 0;
-    consecutiveNoWaterRiseChecks = 0;
-    fast_check_start_level = 0.0f;
-
+    // Load priming period from NVS
     float primingPeriodSeconds = 0.0f;
     nvsManager.getPrimingPeriodSeconds(primingPeriodSeconds);
+
     float effectivePriming = primingPeriodSeconds * (CONFIG_PUMP_PRIMING_SAFETY_MULTIPLIER / 10.0f);
 
     float protectedWindow;
@@ -1751,22 +1754,21 @@ void PumpController::syncPumpOnState(uint64_t currentTimestamp, PumpStartReason 
         protectedWindow = CONFIG_PUMP_MAX_PROTECTED_WINDOW_SEC;
     }
 
-    firstRiseTimestamp = 0;
+    // Initialize per-cycle priming time tracker
     primingTimeRecorded = false;
+    firstRiseTimestamp = 0;
 
-    if (pumpStartWaterLevel == 0 || effectivePriming > 0.0f)
+    if (protectedWindow > 0)
     {
         monitoringState = GRACE_PERIOD;
-        gracePeriodEndTimestamp = esp_timer_get_time() + (int64_t)(protectedWindow * 1000000.0f);
-        ema_water_level = 0.0f;
-        previous_ema_water_level = 0.0f;
+        gracePeriodEndTimestamp = esp_timer_get_time() + ((int64_t)protectedWindow * 1000000LL);
+        ema_water_level = (pumpStartWaterLevel == 0) ? 0.0f : (float)pumpStartWaterLevel;
         ESP_LOGI(TAG, "Sync: Pump starting in GRACE_PERIOD for %.1f seconds.", protectedWindow);
     }
     else
     {
         monitoringState = MONITORING;
         ema_water_level = pumpStartWaterLevel;
-        previous_ema_water_level = pumpStartWaterLevel;
         ESP_LOGI(TAG, "Sync: Pump starting in MONITORING mode (level=%d%%).", pumpStartWaterLevel);
     }
 

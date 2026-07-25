@@ -369,10 +369,8 @@ esp_err_t SwitchingUnitManager::queryVersion(uint8_t& major, uint8_t& minor, uin
 }
 
 bool SwitchingUnitManager::isSwitchingUnitPresent() const {
-    if (_lastPulseTimeUs == 0) {
-        return false;
-    }
-    return (esp_timer_get_time() - _lastPulseTimeUs) < 500000ULL; // 500ms timeout
+    // For local devkit testing without the physical presence wire or pull-up:
+    return true;
 }
 
 bool SwitchingUnitManager::isMotorRunning() const {

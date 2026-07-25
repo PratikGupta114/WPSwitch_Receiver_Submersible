@@ -42,7 +42,7 @@ dependencies:
   idf:
     source:
       type: idf
-    version: 6.0.1
+    version: 5.5.0
 direct_dependencies:
 - espp/cobs
 - espressif/cjson
@@ -51,4 +51,4 @@ direct_dependencies:
 - idf
 manifest_hash: 6b558be774aaf7b6ec9ec2bae63181fdbde3103d5dee5dc98443d4f3562b1424
 target: esp32
-version: 3.0.0
+version: 2.0.0

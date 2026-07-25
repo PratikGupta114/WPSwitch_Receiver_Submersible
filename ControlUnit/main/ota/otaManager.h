@@ -29,8 +29,8 @@
 #define OTA_UPDATE_CHECK_TASK_PRIORITY CONFIG_OTA_TASK_PRIORITY
 #define OTA_WRITE_DATA_BUFFER_LENGTH CONFIG_OTA_WRITE_DATA_BUFFER_LENGTH
 // #define VERSION_CHECK_API_URL "https://34.105.37.184:3001/versionCheck"
-// #define VERSION_CHECK_API_URL "http://192.168.0.171:5001/water-level-analyzer/us-central1/ota/firmwareData/latest"
-// #define FIRMWARE_OTA_UPDATE_URL "http://192.168.0.171:5001/water-level-analyzer/us-central1/ota/firmware.bin"
+// #define VERSION_CHECK_API_URL "http://192.168.0.171:5001/water-level-analyzer/asia-south1/ota/firmwareData/latest"
+// #define FIRMWARE_OTA_UPDATE_URL "http://192.168.0.171:5001/water-level-analyzer/asia-south1/ota/firmware.bin"
 
 #if USE_DEVELOPMENT_SERVER == 1
 #define VERSION_CHECK_API_URL CONFIG_OTA_VERSION_CHECK_URL_DEV

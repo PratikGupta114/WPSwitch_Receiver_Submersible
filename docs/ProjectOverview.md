@@ -79,8 +79,10 @@ WPSwitch_Receiver_Submersible/
 │   ├── platformio.ini       # PlatformIO build configurations
 │   └── ProjectOverview.md   # Detailed SU specification & documentation
 │
-├── ProjectOverview.md       # (This file) Root architecture guide
-└── ProjectStatus.md         # Current tasks, bugs, and release state
+├── docs/                    # System Documentation Folder
+│   ├── ProjectOverview.md   # (This file) Root architecture guide
+│   ├── ProjectStatus.md     # Current tasks, bugs, and release state
+│   └── CommunicationProtocol.md # Detailed communication protocol spec
 ```
 
 ---

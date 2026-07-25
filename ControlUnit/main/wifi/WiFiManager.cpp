@@ -1206,6 +1206,10 @@ bool WiFiManager::getDisconnectionReasonInJson(char *&resultJsonString)
 
 void initSNTPTimeSync()
 {
+    // Set system timezone to IST (GMT+5:30)
+    setenv("TZ", SNTP_TIME_ZONE_INDIA, 1);
+    tzset();
+
     if (sntpOpModeSet == false)
     {
         ESP_LOGI(TAG, "SNTP Init: Setting operating mode to POLL");
@@ -1228,6 +1232,10 @@ void initSNTPTimeSync()
 void timeSyncTask(void *pvParams)
 {
     WiFiManager *wifiManager = (WiFiManager *)pvParams;
+
+    // Ensure timezone is set for local time formatting (IST / GMT+5:30)
+    setenv("TZ", SNTP_TIME_ZONE_INDIA, 1);
+    tzset();
 
     uint64_t lastSyncTick = 0;
     bool firstSync = true;

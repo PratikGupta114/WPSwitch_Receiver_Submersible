@@ -899,6 +899,10 @@ void app_main(void)
     esp_log_level_set("WaterLevelKalmanFilter", ESP_LOG_INFO); // Enable Kalman filter INFO logs for filter operation visibility
     esp_log_level_set("WaterLevelMedianFilter", ESP_LOG_INFO); // Enable median filter INFO logs for filter operation visibility
     
+    // Initialize system timezone to IST (GMT+5:30) for POSIX time functions & RTC conversion
+    setenv("TZ", CONFIG_SNTP_TIME_ZONE, 1);
+    tzset();
+
     // Log restart reason early for debugging (Requirement 1.1)
     HeapMonitor::logRestartReason();
     
@@ -3564,16 +3568,6 @@ void app_main(void)
                 continue;
             }
             
-            // CRITICAL FIX: Rate-limit display updates to prevent IDLE task starvation
-            // Display update with delayMicroseconds() blocks for ~100us per call
-            // Water level changes slowly (~500ms sensor updates), so update display max once per 500ms
-            static uint32_t lastDisplayUpdate = 0;
-            uint32_t currentTime = esp_timer_get_time() / 1000; // Convert to milliseconds
-            if (currentTime - lastDisplayUpdate >= 500) {
-                peripheralManager.displayTwoDigitNumber(sensorData->waterLevel);
-                lastDisplayUpdate = currentTime;
-            }
-
             if (previousWaterLevel != sensorData->waterLevel)
             {
                 // Only log significant water level changes (>2%) to reduce UART traffic
@@ -3653,6 +3647,15 @@ void app_main(void)
 
             // Get filtered level
             uint8_t filtered_level = waterLevelMedianFilter.getFilteredLevel();
+
+            // CRITICAL FIX: Update 7-segment display with noise-filtered water level
+            // Rate-limited to max once per 500ms to prevent IDLE task starvation
+            static uint32_t lastDisplayUpdate = 0;
+            uint32_t currentTime = esp_timer_get_time() / 1000; // Convert to milliseconds
+            if (currentTime - lastDisplayUpdate >= 500) {
+                peripheralManager.displayTwoDigitNumber(filtered_level);
+                lastDisplayUpdate = currentTime;
+            }
 
             // Enhanced logging: Show raw → kalman → median → final every 10th reading
             static uint32_t filterLogCounter = 0;
