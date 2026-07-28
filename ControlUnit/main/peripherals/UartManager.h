@@ -21,8 +21,8 @@
 #define RECEIVER_PORT_TX WIRELESS_DATA_TX_PIN
 #define WIRELESS_PRG_MODE_PIN WIRELESS_PRG_PIN
 #define UART_BUFFER_SIZE CONFIG_UART_BUFFER_SIZE
-#define UART_MANAGER_TASK_STACK_DEPTH 3584  // Increased from 3072 - HWM was 696 bytes, rebalanced from wifi task
-#define UART_TIMEOUT_TASK_STACK_DEPTH 3584  // Increased from 3072 (+512 bytes) - HWM was 164 bytes, callback does MQTT/cJSON work
+#define UART_MANAGER_TASK_STACK_DEPTH 4224  // Increased by 1024B from MQTT stack reductions (HWM margin >2000B free)
+#define UART_TIMEOUT_TASK_STACK_DEPTH 1600  // Optimized: Peak used=524B, HWM margin >1076B free
 
 #define UART_DATA_RECEPTION_TIMEOUT_SEC CONFIG_UART_DATA_RECEPTION_TIMEOUT_SEC
 

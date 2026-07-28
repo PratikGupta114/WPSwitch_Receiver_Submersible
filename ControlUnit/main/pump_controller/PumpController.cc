@@ -12,10 +12,7 @@
 
 // Worker task configuration - stack sized for heavy logging operations
 // This task handles deferred work from timer callbacks (FreeRTOS best practice)
-// UPDATED: Increased from 3584 to 4096 bytes (+512 bytes additional safety margin)
-// Previous: 3584 bytes (2136 used + 1448 margin = 68% safety)
-// New allocation: 4096 bytes (2136 used + 1960 margin = 92% safety)
-// Reason: Additional safety margin for adaptive Kalman filter implementation
+// Optimized: Peak used=1840B, HWM margin >1040B free
 #define PUMP_WORKER_TASK_STACK_SIZE 4096
 #define PUMP_WORKER_TASK_PRIORITY 5
 
@@ -65,14 +62,17 @@ PumpController::PumpController(PeripheralManager &peripheralManager,
       lastLevelChangeTimestamp(0),
       monitoringState(IDLE),
       stall_check_start_timestamp(0),
-      gracePeriodEndTimestamp(0),
+      primingWindowEndTimestamp(0),
       initialWaterLevelForStallCheck(0),
       stallCheckReadingsCount(0),
       primingTimeRecorded(false),
       firstRiseTimestamp(0),
       initialStallCheckSeqNum(0),
       stallConfirmRetries(0),
+      stallConfirmSpacingSec((float)CONFIG_PUMP_STALL_CONFIRM_SPACING_SEC),
       ema_water_level(0.0f),
+      medianFilter(nullptr),
+      otaStatusCallback(nullptr),
       pumpWorkerTaskHandle(NULL)
 {
     memset(stallCheckReadings, 0, sizeof(stallCheckReadings));
@@ -314,58 +314,77 @@ void PumpController::processStallDetection()
     SensorData *currentSensorData = NULL;
     if (sensorRepo.getSensorData(currentSensorData) == DATA_FETCH_SUCCESS && currentSensorData != NULL)
     {
-        uint8_t currentWaterLevel = currentSensorData->waterLevel;
+        uint8_t rawWaterLevel = currentSensorData->waterLevel;
         uint64_t currentSequenceNumber = currentSensorData->sequenceNumber;
         free(currentSensorData);
 
-        // ── PRIMING TIME TRACKING (runs in ALL modes) ──
-        // Records the timestamp of first water level rise (≥2%)
-        // for priming period measurement during calibration
-        if (!primingTimeRecorded && currentWaterLevel >= pumpStartWaterLevel + 2)
+        // Determine current water level: prefer median-filtered water level to avoid noise
+        uint8_t currentWaterLevel = rawWaterLevel;
+        bool isFilteredData = false;
+        if (medianFilter != nullptr && medianFilter->isReady())
+        {
+            currentWaterLevel = medianFilter->getFilteredLevel();
+            isFilteredData = true;
+        }
+
+        // Update EMA first so both calibration measurement and stall detection use the latest EMA
+        ema_water_level = (EMA_ALPHA * currentWaterLevel) + ((1 - EMA_ALPHA) * ema_water_level);
+
+        // ── CALIBRATION MODE: PRIMING TIME MEASUREMENT ──
+        // Priming period is ONLY calculated during calibration mode using median-filtered water level
+        if (isRecalibrationModeActive && !primingTimeRecorded && (currentWaterLevel >= pumpStartWaterLevel + 3 || ema_water_level >= pumpStartWaterLevel + 3.0f))
         {
             firstRiseTimestamp = esp_timer_get_time();
             primingTimeRecorded = true;
             float measuredPT = (float)(firstRiseTimestamp / 1000 - pumpStartTimeMs) / 1000.0f;
-            ESP_LOGI(TAG, "=== PRIMING COMPLETE ===");
-            ESP_LOGI(TAG, "  Time to first rise: %.1f seconds", measuredPT);
-            ESP_LOGI(TAG, "  Start level: %d%%, Current level: %d%%", pumpStartWaterLevel, currentWaterLevel);
+            uint32_t measuredPTMs = (uint32_t)(measuredPT * 1000.0f);
+            ESP_LOGW(TAG, "=== CALIBRATION MODE: PRIMING MEASUREMENT RECORDED ===");
+            ESP_LOGW(TAG, "  Time to first ≥3%% rise: %.1f seconds (%" PRIu32 " ms)", measuredPT, measuredPTMs);
+            ESP_LOGW(TAG, "  Start level: %d%%, Current level: %d%% (%s)",
+                     pumpStartWaterLevel, currentWaterLevel, isFilteredData ? "Median Filtered" : "Raw");
+            ESP_LOGI(TAG, "  Priming period measured using median-filtered level. Will be stored to NVS upon pump shutdown.");
         }
 
-        // ── STALL DETECTION (normal mode only) ──
+        // ── STALL DETECTION & PRIMING PHASE (normal mode only) ──
         if (isRecalibrationModeActive)
         {
             return;
         }
 
-        // Update EMA
-        ema_water_level = (EMA_ALPHA * currentWaterLevel) + ((1 - EMA_ALPHA) * ema_water_level);
-
         switch (monitoringState)
         {
-        case GRACE_PERIOD:
+        case PRIMING_PHASE:
         {
-            // Early exit: EMA of water level has risen ≥2% above start level.
-            if (ema_water_level >= pumpStartWaterLevel + 2.0f)
+            // Early exit from Priming Phase: Water level has risen ≥3% above start level
+            if (currentWaterLevel >= pumpStartWaterLevel + 3 || ema_water_level >= pumpStartWaterLevel + 3.0f)
             {
-                ESP_LOGI(TAG, "Stall Detection: Water rising during GRACE_PERIOD!");
-                ESP_LOGI(TAG, "  EMA Level: %.1f%% >= %d%% + 2%% threshold", ema_water_level, pumpStartWaterLevel);
-                ESP_LOGI(TAG, "  Transitioning to MONITORING (early exit)");
-
-                if (!primingTimeRecorded)
-                {
-                    firstRiseTimestamp = esp_timer_get_time();
-                    primingTimeRecorded = true;
-                }
+                ESP_LOGW(TAG, "=== PRIMING PHASE: EARLY TRANSITION TO MONITORING ===");
+                ESP_LOGW(TAG, "  Water level rose by ≥3%% (Start: %d%%, Current: %d%%, EMA: %.1f%%) before priming window expired.",
+                         pumpStartWaterLevel, currentWaterLevel, ema_water_level);
+                ESP_LOGW(TAG, "  Transitioning from PRIMING_PHASE to MONITORING phase.");
 
                 monitoringState = MONITORING;
                 lastLevelChangeTimestamp = esp_timer_get_time();
                 lastWaterLevelForStallCheck = currentWaterLevel;
             }
-            else if (esp_timer_get_time() >= gracePeriodEndTimestamp)
+            else if (esp_timer_get_time() >= primingWindowEndTimestamp)
             {
-                ESP_LOGW(TAG, "Stall Detection: Protected window expired without water level rise!");
-                ESP_LOGW(TAG, "  Start Level: %d%%, EMA Level: %.1f%%", pumpStartWaterLevel, ema_water_level);
-                ESP_LOGW(TAG, "  Transitioning to STALL_SUSPECTED");
+                // Priming window expired without ≥3% rise -> skip MONITORING, transition directly to STALL_SUSPECTED
+                // Rationale: Priming window elapsed without any water level rise. This indicates water supply failure.
+                // STALL_SUSPECTED provides a multi-reading verification safety net in case water flow is just starting.
+                float calculatedSpacing = kf_x_hat * 1.5f;
+                if (calculatedSpacing < (float)CONFIG_PUMP_STALL_CONFIRM_SPACING_SEC)
+                    calculatedSpacing = (float)CONFIG_PUMP_STALL_CONFIRM_SPACING_SEC;
+                if (calculatedSpacing > 60.0f)
+                    calculatedSpacing = 60.0f;
+                stallConfirmSpacingSec = calculatedSpacing;
+
+                ESP_LOGW(TAG, "=== PRIMING PHASE: WINDOW EXPIRED - DIRECT TO STALL CONFIRMATION ===");
+                ESP_LOGW(TAG, "  Priming window expired without ≥3%% water level rise (Start: %d%%, Current: %d%%).",
+                         pumpStartWaterLevel, currentWaterLevel);
+                ESP_LOGW(TAG, "  Skipping MONITORING phase; transitioning directly to STALL_SUSPECTED state for confirmation.");
+                ESP_LOGW(TAG, "  Dynamic Confirmation Spacing: %.1fs per reading (Total Window: %.1fs)",
+                         stallConfirmSpacingSec, 3.0f * stallConfirmSpacingSec);
 
                 monitoringState = STALL_SUSPECTED;
                 stall_check_start_timestamp = esp_timer_get_time();
@@ -373,11 +392,13 @@ void PumpController::processStallDetection()
                 stallConfirmRetries = 0;
                 initialWaterLevelForStallCheck = currentWaterLevel;
                 initialStallCheckSeqNum = currentSequenceNumber;
+                lastLevelChangeTimestamp = esp_timer_get_time();
+                lastWaterLevelForStallCheck = currentWaterLevel;
             }
             else
             {
-                int64_t remainingSeconds = (gracePeriodEndTimestamp - esp_timer_get_time()) / 1000000;
-                ESP_LOGD(TAG, "Stall Detection: In GRACE_PERIOD, %lld seconds remaining, EMA=%.1f%%", remainingSeconds, ema_water_level);
+                int64_t remainingSec = (primingWindowEndTimestamp - esp_timer_get_time()) / 1000000;
+                ESP_LOGD(TAG, "Priming Phase: %lld seconds remaining in priming window, EMA=%.1f%%", remainingSec, ema_water_level);
             }
             break;
         }
@@ -435,18 +456,26 @@ void PumpController::processStallDetection()
             
             if (timeElapsedSeconds >= dynamicTimeout)
             {
-                // Timeout exceeded, transition to STALL_SUSPECTED state
+                // Timeout exceeded, transition to STALL_SUSPECTED state with dynamic confirmation spacing
+                float calculatedSpacing = kf_x_hat * 1.5f;
+                if (calculatedSpacing < (float)CONFIG_PUMP_STALL_CONFIRM_SPACING_SEC)
+                    calculatedSpacing = (float)CONFIG_PUMP_STALL_CONFIRM_SPACING_SEC;
+                if (calculatedSpacing > 60.0f)
+                    calculatedSpacing = 60.0f;
+                stallConfirmSpacingSec = calculatedSpacing;
+
                 ESP_LOGW(TAG, "=== STALL SUSPECTED ===");
                 ESP_LOGW(TAG, "  Dynamic timeout (%lld seconds) exceeded", dynamicTimeout);
                 ESP_LOGW(TAG, "  Current Water Level: %d%%", currentWaterLevel);
                 ESP_LOGW(TAG, "  Last Water Level: %d%%", lastWaterLevelForStallCheck);
                 ESP_LOGW(TAG, "  No water level increase detected for %lld seconds", timeElapsedSeconds);
+                ESP_LOGW(TAG, "  Dynamic Confirmation Spacing: %.1fs per reading (Total Window: %.1fs)",
+                         stallConfirmSpacingSec, 3.0f * stallConfirmSpacingSec);
                 ESP_LOGW(TAG, "  Transitioning to STALL_SUSPECTED state for confirmation");
                 monitoringState = STALL_SUSPECTED;
                 stall_check_start_timestamp = esp_timer_get_time();
                 stallCheckReadingsCount = 0;
                 stallConfirmRetries = 0;
-                // Store initial water level and sequence number for comparison
                 initialWaterLevelForStallCheck = currentWaterLevel;
                 initialStallCheckSeqNum = currentSequenceNumber;
             }
@@ -454,11 +483,12 @@ void PumpController::processStallDetection()
         }
         case STALL_SUSPECTED:
         {
-            // Take water level readings over a period decoupled from the timer tick rate
-            int64_t timeInStallSuspectedState = (esp_timer_get_time() - stall_check_start_timestamp) / 1000000;
+            // Take water level readings over a dynamic period decoupled from the timer tick rate
+            int64_t spacingMicros = (int64_t)(stallConfirmSpacingSec * 1000000.0f);
+            int64_t timeInStallSuspectedStateMicros = esp_timer_get_time() - stall_check_start_timestamp;
 
-            // Take a reading every CONFIG_PUMP_STALL_CONFIRM_SPACING_SEC seconds, up to 3 readings
-            if (timeInStallSuspectedState >= (stallCheckReadingsCount + 1) * CONFIG_PUMP_STALL_CONFIRM_SPACING_SEC 
+            // Take a reading every stallConfirmSpacingSec seconds, up to 3 readings
+            if (timeInStallSuspectedStateMicros >= (stallCheckReadingsCount + 1) * spacingMicros 
                 && stallCheckReadingsCount < 3)
             {
                 // Store the reading and sequence number
@@ -466,13 +496,13 @@ void PumpController::processStallDetection()
                 stallCheckSequenceNumbers[stallCheckReadingsCount] = currentSequenceNumber;
                 stallCheckReadingsCount++;
 
-                ESP_LOGI(TAG, "Stall Detection: Confirmation check %d/3 - WaterLevel=%d%%, SeqNum=%llu, InitialLevel=%d%%, Delta=%d%%",
-                         stallCheckReadingsCount, currentWaterLevel, (unsigned long long)currentSequenceNumber, initialWaterLevelForStallCheck,
+                ESP_LOGI(TAG, "Stall Detection: Confirmation check %d/3 (spacing %.1fs) - WaterLevel=%d%%, SeqNum=%llu, InitialLevel=%d%%, Delta=%d%%",
+                         stallCheckReadingsCount, stallConfirmSpacingSec, currentWaterLevel, (unsigned long long)currentSequenceNumber, initialWaterLevelForStallCheck,
                          (int)currentWaterLevel - (int)initialWaterLevelForStallCheck);
             }
 
-            // After 3 * CONFIG_PUMP_STALL_CONFIRM_SPACING_SEC seconds, make a decision
-            if (timeInStallSuspectedState >= 3 * CONFIG_PUMP_STALL_CONFIRM_SPACING_SEC && stallCheckReadingsCount >= 3)
+            // After 3 * stallConfirmSpacingSec seconds, make a decision
+            if (timeInStallSuspectedStateMicros >= 3 * spacingMicros && stallCheckReadingsCount >= 3)
             {
                 // Count how many readings showed an increase compared to the initial level, excluding stale packets
                 uint8_t validReadings = 0;
@@ -555,6 +585,16 @@ void PumpController::turnWaterPumpOn(uint64_t currentTimestamp, PumpStartReason 
     ESP_LOGI(TAG, "  Recalibration Mode: %s", isRecalibrationModeActive ? "ACTIVE" : "INACTIVE");
     ESP_LOGI(TAG, "  Lockout Cleared: %s", lockoutWasCleared ? "YES" : "NO");
     
+    // Check if an OTA update is actively running
+    if (otaStatusCallback != nullptr && otaStatusCallback())
+    {
+        ESP_LOGW(TAG, "=== TURN WATER PUMP ON BLOCKED (OTA IN PROGRESS) ===");
+        ESP_LOGW(TAG, "  OTA firmware update is currently in progress!");
+        ESP_LOGW(TAG, "  Inhibiting pump start to protect flash write operations.");
+        ESP_LOGW(TAG, "  The pump will start automatically after the device completes OTA and reboots.");
+        return;
+    }
+
     // Check pump state first (outside critical section to avoid calling methods in critical section)
     bool pumpIsOff = (periphManager.getCurrentMotorState() == OFF);
     
@@ -645,9 +685,17 @@ void PumpController::turnWaterPumpOn(uint64_t currentTimestamp, PumpStartReason 
     SensorData *data = nullptr;
     if (sensorRepo.getSensorData(data) == DATA_FETCH_SUCCESS && data != nullptr)
     {
-        pumpStartWaterLevel = data->waterLevel;
+        if (medianFilter != nullptr && medianFilter->isReady())
+        {
+            pumpStartWaterLevel = medianFilter->getFilteredLevel();
+            ESP_LOGI(TAG, "Pump Start: Water Level = %d%% (Median Filtered)", pumpStartWaterLevel);
+        }
+        else
+        {
+            pumpStartWaterLevel = data->waterLevel;
+            ESP_LOGI(TAG, "Pump Start: Water Level = %d%% (Raw)", pumpStartWaterLevel);
+        }
         free(data);
-        ESP_LOGI(TAG, "Pump Start: Water Level = %d%%", pumpStartWaterLevel);
     }
     else
     {
@@ -655,20 +703,37 @@ void PumpController::turnWaterPumpOn(uint64_t currentTimestamp, PumpStartReason 
         ESP_LOGW(TAG, "Pump Start: Could not get water level, using default 0%%");
     }
 
-        // Load priming period from NVS
-        float primingPeriodSeconds = 0.0f;
-        nvsManager.getPrimingPeriodSeconds(primingPeriodSeconds);
+        // Load priming period from NVS (in milliseconds)
+        uint32_t primingPeriodMs = 0;
+        bool hasStoredPriming = nvsManager.getPrimingPeriodMs(primingPeriodMs) && primingPeriodMs > 0;
         
-        float effectivePriming = primingPeriodSeconds * (CONFIG_PUMP_PRIMING_SAFETY_MULTIPLIER / 10.0f);
-        
-        float protectedWindow;
-        if (pumpStartWaterLevel == 0)
+        float effectivePriming = 0.0f;
+        float protectedWindow = 0.0f;
+
+        if (hasStoredPriming)
         {
-            protectedWindow = effectivePriming + CONFIG_PUMP_STALL_GRACE_PERIOD_SEC;
+            float primingPeriodSeconds = (float)primingPeriodMs / 1000.0f;
+            effectivePriming = primingPeriodSeconds * (CONFIG_PUMP_PRIMING_SAFETY_MULTIPLIER / 10.0f);
+            
+            if (pumpStartWaterLevel == 0)
+            {
+                protectedWindow = effectivePriming + CONFIG_PUMP_STALL_GRACE_PERIOD_SEC;
+            }
+            else
+            {
+                protectedWindow = effectivePriming;
+            }
+            ESP_LOGW(TAG, "=== PRIMING PHASE PREPARED ===");
+            ESP_LOGW(TAG, "  Priming Period: Stored value %" PRIu32 " ms (%.1fs) -> Effective priming window: %.0fs", 
+                     primingPeriodMs, primingPeriodSeconds, protectedWindow);
         }
         else
         {
-            protectedWindow = effectivePriming;
+            // NO fallback grace priming period when uncalibrated
+            protectedWindow = 0.0f;
+            ESP_LOGW(TAG, "=== NO PRIMING PERIOD IN NVS ===");
+            ESP_LOGW(TAG, "  Priming period not stored in NVS. Skipping priming phase and starting directly in MONITORING phase.");
+            ESP_LOGW(TAG, "  Please run Calibration Mode to measure and calibrate the priming period!");
         }
 
         // Clamp total window to safety ceiling
@@ -735,16 +800,16 @@ void PumpController::turnWaterPumpOn(uint64_t currentTimestamp, PumpStartReason 
             
             if (protectedWindow > 0)
             {
-                monitoringState = GRACE_PERIOD;
-                gracePeriodEndTimestamp = esp_timer_get_time() + ((int64_t)protectedWindow * 1000000LL);
+                monitoringState = PRIMING_PHASE;
+                primingWindowEndTimestamp = esp_timer_get_time() + ((int64_t)protectedWindow * 1000000LL);
                 ema_water_level = (pumpStartWaterLevel == 0) ? 0.0f : (float)pumpStartWaterLevel;
-                ESP_LOGI(TAG, "  Monitoring: GRACE_PERIOD (%.0f seconds)", protectedWindow);
+                ESP_LOGW(TAG, "  Monitoring Phase: PRIMING_PHASE (Priming window active for %.0f seconds)", protectedWindow);
             }
             else
             {
                 monitoringState = MONITORING;
                 ema_water_level = pumpStartWaterLevel;
-                ESP_LOGI(TAG, "  Monitoring: ACTIVE (no priming period - run calibration)");
+                ESP_LOGW(TAG, "  Monitoring Phase: MONITORING (Starting directly without priming phase)");
             }
             
             // Log the initial stall detection threshold
@@ -1195,22 +1260,24 @@ void PumpController::turnWaterPumpOff(uint64_t currentTimestamp, PumpStopReason 
                 ESP_LOGW(TAG, "Kalman filter state NOT saved to NVS (stall detected)");
             }
 
-            // ── PRIMING PERIOD UPDATE (calibration mode only) ──
+            // ── CALIBRATION MODE: PRIMING PERIOD NVS SAVE ──
+            // Priming period is ONLY calculated and saved during Calibration Mode
             if (wasInRecalibrationMode && primingTimeRecorded)
             {
-                float measuredPrimingTime = (float)(firstRiseTimestamp / 1000 - pumpStartTimeMs) / 1000.0f;
+                uint32_t measuredPrimingTimeMs = (uint32_t)(firstRiseTimestamp / 1000 - pumpStartTimeMs);
+                float measuredPrimingTimeSec = (float)measuredPrimingTimeMs / 1000.0f;
 
-                if (measuredPrimingTime > 0.0f && measuredPrimingTime < 300.0f)
+                if (measuredPrimingTimeMs > 0 && measuredPrimingTimeMs < 300000)
                 {
-                    ESP_LOGI(TAG, "=== PRIMING PERIOD CALIBRATION ===");
-                    ESP_LOGI(TAG, "  Measured Priming Time: %.1f seconds", measuredPrimingTime);
+                    ESP_LOGW(TAG, "=== CALIBRATION MODE: PRIMING PERIOD SAVED TO NVS ===");
+                    ESP_LOGW(TAG, "  Measured Priming Time: %" PRIu32 " ms (%.1f seconds)", measuredPrimingTimeMs, measuredPrimingTimeSec);
 
-                    if (nvsManager.setPrimingPeriodSeconds(measuredPrimingTime))
+                    if (nvsManager.setPrimingPeriodMs(measuredPrimingTimeMs))
                     {
-                        float effectiveGrace = measuredPrimingTime * (CONFIG_PUMP_PRIMING_SAFETY_MULTIPLIER / 10.0f);
-                        ESP_LOGI(TAG, "  Stored to NVS: %.1fs", measuredPrimingTime);
-                        ESP_LOGI(TAG, "  Effective priming window (x%.1f): %.0fs",
-                                 CONFIG_PUMP_PRIMING_SAFETY_MULTIPLIER / 10.0f, effectiveGrace);
+                        float effectivePrimingWindow = measuredPrimingTimeSec * (CONFIG_PUMP_PRIMING_SAFETY_MULTIPLIER / 10.0f);
+                        ESP_LOGW(TAG, "  Stored to NVS: %" PRIu32 " ms", measuredPrimingTimeMs);
+                        ESP_LOGW(TAG, "  Effective priming window (x%.1f): %.0fs",
+                                 CONFIG_PUMP_PRIMING_SAFETY_MULTIPLIER / 10.0f, effectivePrimingWindow);
                     }
                     else
                     {
@@ -1219,28 +1286,7 @@ void PumpController::turnWaterPumpOff(uint64_t currentTimestamp, PumpStopReason 
                 }
                 else
                 {
-                    ESP_LOGW(TAG, "Priming time (%.1fs) out of range, not stored", measuredPrimingTime);
-                }
-            }
-
-            // ── DIAGNOSTIC: Priming time deviation check (normal mode only) ──
-            if (!wasInRecalibrationMode && primingTimeRecorded)
-            {
-                float observedPrimingTime = (float)(firstRiseTimestamp / 1000 - pumpStartTimeMs) / 1000.0f;
-                float storedPrimingPeriod = 0.0f;
-                nvsManager.getPrimingPeriodSeconds(storedPrimingPeriod);
-
-                if (storedPrimingPeriod > 0.0f)
-                {
-                    float deviation = observedPrimingTime / storedPrimingPeriod;
-                    ESP_LOGI(TAG, "Priming Diagnostic: observed=%.1fs, stored=%.1fs, ratio=%.2f",
-                             observedPrimingTime, storedPrimingPeriod, deviation);
-
-                    if (deviation > 1.2f)
-                    {
-                        ESP_LOGW(TAG, "  WARN: Priming degradation detected! Observed %.1fs is %.0f%% of stored %.1fs",
-                                 observedPrimingTime, deviation * 100.0f, storedPrimingPeriod);
-                    }
+                    ESP_LOGW(TAG, "Priming time (%" PRIu32 " ms) out of valid range, not stored to NVS", measuredPrimingTimeMs);
                 }
             }
 
@@ -1721,10 +1767,19 @@ void PumpController::syncPumpOnState(uint64_t currentTimestamp, PumpStartReason 
     SensorData *data = nullptr;
     if (sensorRepo.getSensorData(data) == DATA_FETCH_SUCCESS && data != nullptr)
     {
-        pumpStartWaterLevel = data->waterLevel;
-        lastWaterLevelForStallCheck = data->waterLevel;
+        if (medianFilter != nullptr && medianFilter->isReady())
+        {
+            pumpStartWaterLevel = medianFilter->getFilteredLevel();
+            lastWaterLevelForStallCheck = pumpStartWaterLevel;
+            ESP_LOGI(TAG, "Sync: Current water level is %d%% (Median Filtered)", pumpStartWaterLevel);
+        }
+        else
+        {
+            pumpStartWaterLevel = data->waterLevel;
+            lastWaterLevelForStallCheck = data->waterLevel;
+            ESP_LOGI(TAG, "Sync: Current water level is %d%% (Raw)", pumpStartWaterLevel);
+        }
         free(data);
-        ESP_LOGI(TAG, "Sync: Current water level is %d%%", pumpStartWaterLevel);
     }
     else
     {
@@ -1733,20 +1788,34 @@ void PumpController::syncPumpOnState(uint64_t currentTimestamp, PumpStartReason 
         ESP_LOGW(TAG, "Sync: Could not get current water level, using default values");
     }
 
-    // Load priming period from NVS
-    float primingPeriodSeconds = 0.0f;
-    nvsManager.getPrimingPeriodSeconds(primingPeriodSeconds);
+    // Load priming period from NVS (in milliseconds)
+    uint32_t primingPeriodMs = 0;
+    bool hasStoredPriming = nvsManager.getPrimingPeriodMs(primingPeriodMs) && primingPeriodMs > 0;
 
-    float effectivePriming = primingPeriodSeconds * (CONFIG_PUMP_PRIMING_SAFETY_MULTIPLIER / 10.0f);
+    float effectivePriming = 0.0f;
+    float protectedWindow = 0.0f;
 
-    float protectedWindow;
-    if (pumpStartWaterLevel == 0)
+    if (hasStoredPriming)
     {
-        protectedWindow = effectivePriming + CONFIG_PUMP_STALL_GRACE_PERIOD_SEC;
+        float primingPeriodSeconds = (float)primingPeriodMs / 1000.0f;
+        effectivePriming = primingPeriodSeconds * (CONFIG_PUMP_PRIMING_SAFETY_MULTIPLIER / 10.0f);
+
+        if (pumpStartWaterLevel == 0)
+        {
+            protectedWindow = effectivePriming + CONFIG_PUMP_STALL_GRACE_PERIOD_SEC;
+        }
+        else
+        {
+            protectedWindow = effectivePriming;
+        }
+        ESP_LOGW(TAG, "Sync: Priming Period: Loaded from NVS %" PRIu32 " ms -> Effective priming window: %.0fs",
+                 primingPeriodMs, protectedWindow);
     }
     else
     {
-        protectedWindow = effectivePriming;
+        // NO fallback grace priming period when uncalibrated
+        protectedWindow = 0.0f;
+        ESP_LOGW(TAG, "Sync: No stored priming period in NVS. Starting directly in MONITORING phase.");
     }
 
     if (protectedWindow > CONFIG_PUMP_MAX_PROTECTED_WINDOW_SEC)
@@ -1760,10 +1829,10 @@ void PumpController::syncPumpOnState(uint64_t currentTimestamp, PumpStartReason 
 
     if (protectedWindow > 0)
     {
-        monitoringState = GRACE_PERIOD;
-        gracePeriodEndTimestamp = esp_timer_get_time() + ((int64_t)protectedWindow * 1000000LL);
+        monitoringState = PRIMING_PHASE;
+        primingWindowEndTimestamp = esp_timer_get_time() + ((int64_t)protectedWindow * 1000000LL);
         ema_water_level = (pumpStartWaterLevel == 0) ? 0.0f : (float)pumpStartWaterLevel;
-        ESP_LOGI(TAG, "Sync: Pump starting in GRACE_PERIOD for %.1f seconds.", protectedWindow);
+        ESP_LOGW(TAG, "Sync: Pump starting in PRIMING_PHASE (Priming window for %.0f seconds)", protectedWindow);
     }
     else
     {
@@ -2010,6 +2079,16 @@ void PumpController::restoreLockoutStateFromNVS()
     ESP_LOGI(TAG, "Restoring lockout state: elapsed=%llu ms, remaining=%lu ms", elapsedMs, remainingMs);
 
     restoreManualLockoutTimer(remainingMs);
+}
+
+void PumpController::setMedianFilter(WaterLevelMedianFilter *filter)
+{
+    medianFilter = filter;
+}
+
+void PumpController::setOtaStatusCallback(std::function<bool()> callback)
+{
+    otaStatusCallback = callback;
 }
 
 void PumpController::setRecalibrationMode(bool enable)

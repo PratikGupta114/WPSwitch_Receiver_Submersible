@@ -19,7 +19,7 @@
 
 // Global LED brightness control (0-100%)
 #define LED_BRIGHTNESS_PERCENT 10
-#define LED_TASK_STACK_SIZE 2048  // Increased to 2048 bytes for safe HWM headroom (>1000 bytes)
+#define LED_TASK_STACK_SIZE 1984  // Optimized: Peak used=952B, HWM margin >1032B free
 #define LED_TASK_PRIORITY 5
 
 // Structure to represent RGB color (compatible with pixel_t from WS2812.h)

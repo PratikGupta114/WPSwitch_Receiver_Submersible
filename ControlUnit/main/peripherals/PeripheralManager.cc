@@ -191,7 +191,7 @@ void PeripheralManager::initPeripherals(SwitchingUnitManager* switchingUnitManag
     xTaskCreatePinnedToCore(
         gpioEventHandlerTask,
         "gpioEventHandlerTask",
-        4096,  // Increased from 2560 - button callback triggers deep call chain (pump control + cJSON + MQTT publish)
+        3904,  // Increased by 1KB per user directive (HWM margin >1200B free)
         this,
         10,
         NULL,

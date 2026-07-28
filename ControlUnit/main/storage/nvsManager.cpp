@@ -1427,14 +1427,14 @@ esp_err_t NVSManager::writeUint8(const char *key, uint8_t value)
     return ESP_OK;
 }
 
-bool NVSManager::setPrimingPeriodSeconds(float seconds)
+bool NVSManager::setPrimingPeriodMs(uint32_t milliseconds)
 {
-    // Validation: Reject unreasonable values (e.g. negative or > 10 minutes)
-    if (seconds < 0.0f || seconds > 600.0f)
+    // Validation: Reject unreasonable values (e.g. > 10 minutes = 600,000 ms)
+    if (milliseconds > 600000)
     {
         ESP_LOGE(TAG, "!!! REJECTED INVALID PRIMING PERIOD !!!");
-        ESP_LOGE(TAG, "  Attempted to store: %.2f seconds", seconds);
-        ESP_LOGE(TAG, "  Valid range: 0.0 - 600.0 seconds");
+        ESP_LOGE(TAG, "  Attempted to store: %" PRIu32 " ms", milliseconds);
+        ESP_LOGE(TAG, "  Valid range: 0 - 600000 ms");
         return false;
     }
 
@@ -1446,7 +1446,7 @@ bool NVSManager::setPrimingPeriodSeconds(float seconds)
         return false;
     }
 
-    result = nvs_set_u32(handle, "prime_sec", (uint32_t)(seconds * 1000.0f));
+    result = nvs_set_u32(handle, "prime_ms", milliseconds);
     if (result != ESP_OK)
     {
         ESP_LOGE(TAG, "Failed to set priming period: %s", esp_err_to_name(result));
@@ -1463,11 +1463,11 @@ bool NVSManager::setPrimingPeriodSeconds(float seconds)
     }
 
     nvs_close(handle);
-    ESP_LOGI(TAG, "Priming period stored to NVS: %.2f seconds", seconds);
+    ESP_LOGI(TAG, "Priming period stored to NVS: %" PRIu32 " ms", milliseconds);
     return true;
 }
 
-bool NVSManager::getPrimingPeriodSeconds(float &seconds)
+bool NVSManager::getPrimingPeriodMs(uint32_t &milliseconds)
 {
     nvs_handle_t handle;
     esp_err_t result = nvs_open(NVS_RECEIVER_DEVICE_PARAMS_NAMESPACE, NVS_READONLY, &handle);
@@ -1477,21 +1477,22 @@ bool NVSManager::getPrimingPeriodSeconds(float &seconds)
         return false;
     }
 
-    uint32_t value;
-    result = nvs_get_u32(handle, "prime_sec", &value);
+    uint32_t value = 0;
+    result = nvs_get_u32(handle, "prime_ms", &value);
+
     if (result == ESP_OK)
     {
-        seconds = (float)value / 1000.0f;
-        
-        if (seconds > 600.0f || seconds < 0.0f)
+        milliseconds = value;
+
+        if (milliseconds > 600000)
         {
             ESP_LOGE(TAG, "!!! REJECTED CORRUPTED PRIMING PERIOD FROM NVS !!!");
-            ESP_LOGE(TAG, "  Loaded value: %.2f seconds", seconds);
+            ESP_LOGE(TAG, "  Loaded value: %" PRIu32 " ms", milliseconds);
             nvs_close(handle);
             return false;
         }
-        
-        ESP_LOGI(TAG, "Priming period loaded from NVS: %.2f seconds", seconds);
+
+        ESP_LOGI(TAG, "Priming period loaded from NVS: %" PRIu32 " ms", milliseconds);
     }
     nvs_close(handle);
 
@@ -1503,6 +1504,7 @@ bool NVSManager::getPrimingPeriodSeconds(float &seconds)
     else if (result != ESP_OK)
     {
         ESP_LOGE(TAG, "Failed to get priming period: %s", esp_err_to_name(result));
+        milliseconds = 0;
         return false;
     }
 

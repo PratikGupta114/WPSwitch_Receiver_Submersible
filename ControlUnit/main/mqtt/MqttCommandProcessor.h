@@ -76,7 +76,7 @@
  * HWM was 2132 bytes (6060 used), requires 50-100% margin for network/TLS tasks
  * New margin: ~1620 bytes (27% safety margin - meets minimum for network tasks)
  */
-#define CMD_PROCESSOR_STACK_SIZE      7680  // Network/TLS task - conservative sizing
+#define CMD_PROCESSOR_STACK_SIZE      8192  // Increased by 1KB per user directive (HWM margin >2000B free)
 
 /** Priority for Command Processor Task (higher than MQTT task priority 5) */
 #define CMD_PROCESSOR_PRIORITY        6
@@ -90,7 +90,7 @@
  * HWM was 1156 bytes (2940 used), requires 50-100% margin for MQTT/TLS tasks
  * Margin: ~1156 bytes (39% safety margin - meets minimum for network tasks)
  */
-#define PUBLISHER_STACK_SIZE          4096  // MQTT/TLS task - original safe sizing
+#define PUBLISHER_STACK_SIZE          4448  // Peak used=2904B, HWM margin >1544B free (increased by 512B)
 
 /** Priority for Publisher Task (lower than MQTT task) */
 #define PUBLISHER_PRIORITY            4

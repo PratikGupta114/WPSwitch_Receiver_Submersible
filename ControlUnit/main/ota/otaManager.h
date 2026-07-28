@@ -22,7 +22,7 @@
 #define OTA_KEEPALIVE_INTERVAL CONFIG_OTA_KEEPALIVE_INTERVAL_SEC
 #define OTA_KEEPALIVE_COUNT CONFIG_OTA_KEEPALIVE_COUNT
 
-#define VERSION_NAME_REGEX "^([1-9]{1,2}\\.[0-9]{1,2}\\.[0-9]{1,2})$"
+#define VERSION_NAME_REGEX "^([0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3})$"
 
 // Increased to 8192 words (~32 KB) to avoid stack overflow during TLS / HTTP OTA operations
 #define OTA_UPDATE_CHECK_TASK_STACK_DEPTH CONFIG_OTA_TASK_STACK_DEPTH

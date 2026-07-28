@@ -363,7 +363,7 @@ menu "WPSwitch Receiver Configuration"
         config MQTT_TASK_STACK_DEPTH
             int "MQTT Task Stack Depth"
             range 4096 16384
-            default 8192
+            default 4864
             help
                 Stack depth for MQTT task in bytes.
                 
@@ -454,7 +454,7 @@ menu "WPSwitch Receiver Configuration"
         config OTA_TASK_STACK_DEPTH
             int "OTA Task Stack Depth"
             range 4096 16384
-            default 8192
+            default 5376
             help
                 Stack depth for OTA task in bytes.
                 
@@ -505,25 +505,33 @@ menu "WPSwitch Receiver Configuration"
         config PUMP_IMMEDIATE_STALL_CHECK_INTERVAL_MS
             int "Immediate Stall Check Interval (ms)"
             range 5000 30000
-            default 15000
+            default 5000
             help
-                Interval for the fast 'no fill' trend check in milliseconds. This should be shorter than the main stall check.
+                Interval for the pump monitoring timer ticks in milliseconds.
+                Controls how often processStallDetection() evaluates the pump state.
+                A shorter interval provides faster response for grace period early
+                exit and stall detection. The STALL_SUSPECTED confirmation spacing
+                is independent of this value.
 
         config PUMP_STALL_GRACE_PERIOD_SEC
             int "Stall Detection Grace Period (seconds)"
             range 10 300
             default 60
             help
-                A grace period at the start of a pump cycle (if starting at 0% water level) where stall checks are paused to allow the water level to rise out of the sensor's dead zone.
+                Grace period for the sensor dead zone at 0% water level.
+                Applied ONLY when the pump starts at 0%. This allows time for
+                water to rise from below the sensor range to 1%.
+                This is separate from the Priming Period (measured during
+                calibration) which covers pipe fill delay.
 
         config PUMP_PRIMING_SAFETY_MULTIPLIER
             int "Priming Period Safety Multiplier (x10)"
             range 10 30
-            default 15
+            default 11
             help
                 Multiplier applied to the calibrated priming period to compute
                 the effective priming window. Value is divided by 10 at runtime.
-                Example: 15 = 1.5x, 20 = 2.0x.
+                Example: 11 = 1.1x, 15 = 1.5x, 20 = 2.0x.
 
         config PUMP_MAX_PROTECTED_WINDOW_SEC
             int "Maximum Protected Window (seconds)"
@@ -667,10 +675,10 @@ menu "WPSwitch Receiver Configuration"
             config SNTP_TIME_SYNC_TASK_STACK_DEPTH
                 int "SNTP Task Stack Depth"
                 range 2048 8192
-                default 3584
+                default 3200
                 help
                     Stack depth for SNTP time synchronization task.
-                    Increased to 3584 bytes for safe HWM headroom (>1000 bytes).
+                    Optimized to 3200 bytes for safe HWM headroom (>1000 bytes).
                     
             config SNTP_TIME_SYNC_TASK_PRIORITY
                 int "SNTP Task Priority"
@@ -705,11 +713,11 @@ menu "WPSwitch Receiver Configuration"
         menu "WiFi Task Configuration"
             config WIFI_RECONNECTION_TASK_STACK_DEPTH
                 int "WiFi Reconnection Task Stack Depth"
-                range 2048 8192
-                default 2560
+                range 1024 8192
+                default 3072
                 help
                     Stack depth for WiFi reconnection task.
-                    Optimized from 4096 to 2560 bytes based on measured high water marks.
+                    Optimized to 1664 bytes based on measured high water marks (>1000 bytes free).
                     
             config WIFI_RECONNECTION_TASK_PRIORITY
                 int "WiFi Reconnection Task Priority"

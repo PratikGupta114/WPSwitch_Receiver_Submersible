@@ -16,9 +16,10 @@
 #include "storage/nvsManager.h"
 #include "cJSON.h"
 #include "sdkconfig.h"
+#include "filters/WaterLevelMedianFilter.h"
 
 #ifndef CONFIG_PUMP_PRIMING_SAFETY_MULTIPLIER
-#define CONFIG_PUMP_PRIMING_SAFETY_MULTIPLIER 15
+#define CONFIG_PUMP_PRIMING_SAFETY_MULTIPLIER 11
 #endif
 
 #ifndef CONFIG_PUMP_MAX_PROTECTED_WINDOW_SEC
@@ -146,6 +147,8 @@ public:
      */
     LockoutConfiguration getLockoutConfiguration() const;
 
+    void setMedianFilter(WaterLevelMedianFilter *filter);
+    void setOtaStatusCallback(std::function<bool()> callback);
     void setRecalibrationMode(bool enable);
     bool isRecalibrationMode() const;
 
@@ -153,7 +156,7 @@ private:
     enum PumpMonitoringState
     {
         IDLE,
-        GRACE_PERIOD,
+        PRIMING_PHASE,
         MONITORING,
         STALL_SUSPECTED
     };
@@ -216,7 +219,7 @@ private:
     // For the new stall detection logic
     PumpMonitoringState monitoringState;
     int64_t stall_check_start_timestamp;
-    int64_t gracePeriodEndTimestamp;
+    int64_t primingWindowEndTimestamp;
     uint8_t initialWaterLevelForStallCheck;
     uint8_t stallCheckReadings[3];
     uint8_t stallCheckReadingsCount;
@@ -230,9 +233,13 @@ private:
     uint64_t initialStallCheckSeqNum;         // SeqNum at STALL_SUSPECTED entry
     uint8_t  stallConfirmRetries;             // Number of confirmation restarts due to stale data
     static constexpr uint8_t STALL_CONFIRM_MAX_RETRIES = 1; // Max confirmation restarts for stale data
+    float    stallConfirmSpacingSec;          // Dynamic spacing for STALL_SUSPECTED confirmation readings (seconds)
 
     // EMA smoothing variables for water level
     float ema_water_level;
+
+    WaterLevelMedianFilter *medianFilter;
+    std::function<bool()> otaStatusCallback;
 
     // EMA smoothing factor (alpha)
     static constexpr float EMA_ALPHA = 0.3f;

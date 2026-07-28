@@ -313,7 +313,9 @@ void otaTask(void *params)
             otaManager->abortOTA("Failed to read current firmware version");
             continue;
         }
-        if (currentVersionNumber == latestVersionNumber)
+        bool isVersionMatch = (currentVersionNumber == latestVersionNumber) || 
+                              (currentVersionName != NULL && latestVersionName != NULL && strcmp(currentVersionName, latestVersionName) == 0);
+        if (isVersionMatch)
         {
             ESP_LOGI(TAG, "Firmware up to date ! Current version : (%s) matches target version : (%s)",
                      currentVersionName ? currentVersionName : "UNKNOWN",
@@ -965,19 +967,13 @@ uint32_t OTAManager::getVersionNumberFromString(char *versionStringPtr)
 {
     if (versionStringPtr == NULL)
         return 0;
-    char versionString[10];
-    memcpy(versionString, versionStringPtr, strlen(versionStringPtr) + 1);
-    uint32_t versionNumber = 0;
-    char *token = strtok(versionString, ".");
-    versionNumber |= ((uint32_t)atoi(token) << 16);
 
-    for (int i = 1; i >= 0; i--)
+    unsigned int major = 0, minor = 0, patch = 0;
+    if (sscanf(versionStringPtr, "%u.%u.%u", &major, &minor, &patch) != 3)
     {
-        char *part = strtok(NULL, ".");
-        uint32_t partInt = (uint32_t)atoi(part);
-        versionNumber |= (partInt << (8 * i));
+        return 0;
     }
-    return versionNumber;
+    return ((uint32_t)major << 16) | ((uint32_t)minor << 8) | (uint32_t)patch;
 }
 bool OTAManager::getCurrentFirmwareVersion(char *&versionStringHolder)
 {

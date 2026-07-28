@@ -1181,6 +1181,10 @@ void app_main(void)
         nvsManager,
         initial_min_level_start_pump,
         initial_max_level_stop_pump);
+    pumpController.setMedianFilter(&waterLevelMedianFilter);
+    pumpController.setOtaStatusCallback([&]() -> bool {
+        return otaManager.isOTAUpdateRunning();
+    });
     ledIndication.startLedTask();
 
     // Register callbacks for configuration mode button
@@ -2370,15 +2374,35 @@ void app_main(void)
     otaManager.setOnNewUpdateAvailableListener(
         [&]() -> bool
         {
-            // Check if the water pump is currently active
+            // Rule 1: Check if the water pump is currently active
             if (peripheralManager.getCurrentMotorState() == ON)
             {
                 ESP_LOGW(TAG, "OTA update available but pump is currently running. Postponing OTA update.");
                 return false; // Prevent OTA update while pump is running
             }
 
-            ESP_LOGI(TAG, "OTA update available and pump is not running. Allowing OTA update to proceed.");
-            return true; // Allow OTA update when pump is not running
+            // Rule 2: Check if water level is below the 25% safety threshold
+            // (15% safety buffer above 10% auto-start threshold to prevent pump start during 30-90s OTA window)
+            uint8_t currentLevel = 0;
+            SensorData *data = nullptr;
+            if (sensorDataRepo.getSensorData(data) == DATA_FETCH_SUCCESS && data != nullptr)
+            {
+                currentLevel = data->waterLevel;
+                free(data);
+            }
+            else
+            {
+                currentLevel = waterLevelMedianFilter.isReady() ? waterLevelMedianFilter.getFilteredLevel() : 0;
+            }
+
+            if (currentLevel < 25)
+            {
+                ESP_LOGW(TAG, "OTA update available but water level (%d%%) is below 25%% safety threshold. Postponing OTA update.", currentLevel);
+                return false;
+            }
+
+            ESP_LOGI(TAG, "OTA update conditions met (Pump OFF, Water Level %d%% >= 25%%). Allowing OTA update to proceed.", currentLevel);
+            return true; // Allow OTA update when pump is OFF and water level >= 25%
         });
     otaManager.setOnOTAUpdateStartedListener(
         [&](const char* currentVersion, const char* newVersion) -> void

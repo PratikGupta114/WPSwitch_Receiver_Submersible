@@ -77,9 +77,9 @@ public:
     bool getKalmanStateXHat(float &x_hat);
     bool getKalmanStateP(float &p);
 
-    // Priming period methods
-    bool setPrimingPeriodSeconds(float seconds);
-    bool getPrimingPeriodSeconds(float &seconds);
+    // Priming period methods (in milliseconds)
+    bool setPrimingPeriodMs(uint32_t milliseconds);
+    bool getPrimingPeriodMs(uint32_t &milliseconds);
 
     // Lockout status methods
     bool setLockoutActive(bool active);
