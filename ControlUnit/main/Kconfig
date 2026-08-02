@@ -726,6 +726,22 @@ menu "WPSwitch Receiver Configuration"
                 help
                     Priority level for WiFi reconnection task.
         endmenu
+
+        menu "Schedule Configuration"
+            config SCHEDULE_MAX_ENTRIES
+                int "Maximum Schedule Entries"
+                range 1 10
+                default 5
+                help
+                    Maximum number of scheduled pump run entries stored on-device.
+
+            config SCHEDULE_CHECK_INTERVAL_SEC
+                int "Schedule Check Interval (seconds)"
+                range 5 300
+                default 30
+                help
+                    Interval in seconds between schedule evaluation checks in background task.
+        endmenu
     endmenu
 
 endmenu

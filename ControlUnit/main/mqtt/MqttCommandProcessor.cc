@@ -485,14 +485,13 @@ static void processRequest(const MqttIncomingCmd* cmd) {
 
         size_t responseLen = strlen(response);
 
-        // HYBRID PAYLOAD ALLOCATION:
-        // WiFi scan uses dynamic allocation (transfer ownership of response string)
+        // WiFi scan and schedules use dynamic allocation (transfer ownership of response string)
         // All other requests use fixed buffer (copy and free response string)
-        if (requestType == REQUEST_TYPE_RECEIVER_WIFI_SCAN) {
-            // WiFi scan: Transfer ownership of dynamically allocated response
+        if (requestType == REQUEST_TYPE_RECEIVER_WIFI_SCAN || requestType == REQUEST_TYPE_SCHEDULES) {
+            // Dynamic allocation: Transfer ownership of dynamically allocated response
             // The callback already allocated this memory, we just pass the pointer through
             if (responseLen >= MQTT_CMD_MAX_PAYLOAD_LEN) {
-                ESP_LOGW(TAG, "WiFi scan response truncated from %zu to %d bytes",
+                ESP_LOGW(TAG, "Dynamic response truncated from %zu to %d bytes",
                          responseLen, MQTT_CMD_MAX_PAYLOAD_LEN - 1);
                 responseLen = MQTT_CMD_MAX_PAYLOAD_LEN - 1;
                 response[responseLen] = '\0';  // Truncate in place
@@ -502,7 +501,7 @@ static void processRequest(const MqttIncomingCmd* cmd) {
             outResponse.usesDynamicPayload = true;
             outResponse.payloadLen = (uint16_t)responseLen;
             
-            ESP_LOGD(TAG, "WiFi scan using dynamic payload: %zu bytes", responseLen);
+            ESP_LOGD(TAG, "Request type %d using dynamic payload: %zu bytes", requestType, responseLen);
             
             // Queue the response - if this fails, we must free the memory
             if (MqttCommandProcessor::queueOutgoingResponse(&outResponse)) {
@@ -582,7 +581,12 @@ static void processCommand(const MqttIncomingCmd* cmd) {
     uint32_t* valuePtr = NULL;
     uint8_t valueType = 0xFF;
 
-    if (cJSON_HasObjectItem(messageRoot, "valueType") && cJSON_HasObjectItem(messageRoot, "value")) {
+    if (commandType == COMMAND_TYPE_UPDATE_SCHEDULES) {
+        valuePtr = (uint32_t*)messageRoot;
+        valueType = 0x03; // cJSON payload
+        ESP_LOGI(TAG, "COMMAND received - Type=%d (%s) (cJSON payload)",
+                 commandTypeNumber, deviceCommandTypeToString(commandType));
+    } else if (cJSON_HasObjectItem(messageRoot, "valueType") && cJSON_HasObjectItem(messageRoot, "value")) {
         valueType = (uint8_t)cJSON_GetObjectItem(messageRoot, "valueType")->valueint;
 
         if (valueType == 0x01) {
@@ -627,7 +631,7 @@ static void processCommand(const MqttIncomingCmd* cmd) {
     cJSON* responseRoot = cJSON_CreateObject();
     if (responseRoot == NULL) {
         ESP_LOGE(TAG, "Failed to create JSON object for command ACK");
-        if (valuePtr != NULL) free(valuePtr);
+        if (valuePtr != NULL && commandType != COMMAND_TYPE_UPDATE_SCHEDULES) free(valuePtr);
         return;
     }
 
@@ -640,7 +644,7 @@ static void processCommand(const MqttIncomingCmd* cmd) {
 
     if (responseString == NULL) {
         ESP_LOGE(TAG, "Failed to serialize command ACK JSON");
-        if (valuePtr != NULL) free(valuePtr);
+        if (valuePtr != NULL && commandType != COMMAND_TYPE_UPDATE_SCHEDULES) free(valuePtr);
         return;
     }
 
@@ -680,7 +684,7 @@ static void processCommand(const MqttIncomingCmd* cmd) {
 
     // Cleanup
     cJSON_free(responseString);
-    if (valuePtr != NULL) free(valuePtr);
+    if (valuePtr != NULL && commandType != COMMAND_TYPE_UPDATE_SCHEDULES) free(valuePtr);
 }
 
 // ============================================================================

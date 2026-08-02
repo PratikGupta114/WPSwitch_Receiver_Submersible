@@ -104,7 +104,7 @@ static void printAppDescription(esp_app_desc_t *appDescription)
              appDescription->date,
              appDescription->idf_ver,
              hashString);
-    for (int i = 0; i < 20; ++i)
+    for (int i = 0; i < (sizeof(appDescription->reserv2) / sizeof(appDescription->reserv2[0])); ++i)
     {
         ESP_LOGW(TAG, "reserv2[%d] = 0x%08" PRIX32, i, (uint32_t)appDescription->reserv2[i]);
     }

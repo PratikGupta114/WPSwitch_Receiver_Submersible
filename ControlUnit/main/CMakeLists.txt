@@ -22,6 +22,7 @@ idf_component_register(
         "filters/WaterLevelMedianFilter.cc"
         "filters/WaterLevelKalmanFilter.cc"
         "switching_unit/SwitchingUnitManager.cc"
+        "schedule/ScheduleManager.cc"
     INCLUDE_DIRS
         "."
     EMBED_TXTFILES

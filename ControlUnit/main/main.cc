@@ -31,6 +31,7 @@
 #include "filters/WaterLevelMedianFilter.h"
 #include "filters/WaterLevelKalmanFilter.h"
 #include "switching_unit/SwitchingUnitManager.h"
+#include "schedule/ScheduleManager.h"
 
 #include "esp_heap_caps.h"
 #include "esp_heap_trace.h"
@@ -1185,6 +1186,13 @@ void app_main(void)
     pumpController.setOtaStatusCallback([&]() -> bool {
         return otaManager.isOTAUpdateRunning();
     });
+    ScheduleManager scheduleManager(
+        pumpController,
+        sensorDataRepo,
+        i2cManager,
+        nvsManager,
+        mqttEventPublisher);
+
     ledIndication.startLedTask();
 
     // Register callbacks for configuration mode button
@@ -1477,6 +1485,7 @@ void app_main(void)
     // systems will be properly activated
     ESP_LOGI(TAG, "Performing hardware state synchronization...");
     pumpController.syncWithHardwareState();
+    scheduleManager.init();
 
     //////////////////////////////////////////////////////////////////////////
     // Setup HttpServer Callbacks
@@ -2719,6 +2728,31 @@ void app_main(void)
                 }
             }
             break;
+            case COMMAND_TYPE_UPDATE_SCHEDULES:
+            {
+                if (value == NULL)
+                {
+                    ESP_LOGE(TAG, "COMMAND_TYPE_UPDATE_SCHEDULES: missing JSON payload");
+                    return false;
+                }
+                cJSON *schedulesJson = (cJSON *)value;
+                scheduleManager.updateSchedules(schedulesJson);
+                return true;
+            }
+            break;
+            case COMMAND_TYPE_SET_SCHEDULES_ENABLED:
+            {
+                if (value == NULL)
+                {
+                    ESP_LOGE(TAG, "COMMAND_TYPE_SET_SCHEDULES_ENABLED: missing value");
+                    return false;
+                }
+                bool enableState = (*value != 0);
+                scheduleManager.setSchedulesEnabled(enableState);
+                ESP_LOGI(TAG, "Global schedules %s via MQTT command", enableState ? "enabled" : "disabled");
+                return true;
+            }
+            break;
             case COMMAND_TYPE_RESET_RECEIVER_DEVICE:
             {
                 ESP_LOGE(TAG, "Resetting the receiver device upon receiving mqtt command");
@@ -3232,6 +3266,38 @@ void app_main(void)
                 ESP_LOGI(TAG, "Lockout configuration response generated: enabled=%d, duration=%lu ms, active=%d",
                          config.lockoutFeatureEnabled, config.lockoutDurationMs, config.lockoutCurrentlyActive);
                 
+                return true;
+            }
+            break;
+            case REQUEST_TYPE_SCHEDULES:
+            {
+                ESP_LOGI(TAG, "Schedules query request received");
+                cJSON *root = cJSON_CreateObject();
+                if (root == NULL)
+                {
+                    ESP_LOGE(TAG, "Failed to create JSON object for schedules response");
+                    return false;
+                }
+
+                cJSON_AddNumberToObject(root, "type", REQUEST_TYPE_SCHEDULES);
+                cJSON_AddNumberToObject(root, "status", RESPONSE_TYPE_REQUEST_SUCCEEDED);
+                cJSON_AddBoolToObject(root, "schedulesEnabled", scheduleManager.isSchedulesEnabled());
+
+                cJSON *schedulesArr = scheduleManager.getSchedulesJson();
+                if (schedulesArr != NULL)
+                {
+                    cJSON_AddItemToObject(root, "response", schedulesArr);
+                }
+
+                responseStringHolder = cJSON_PrintUnformatted(root);
+                cJSON_Delete(root);
+
+                if (responseStringHolder == NULL)
+                {
+                    ESP_LOGE(TAG, "Failed to serialize schedules response JSON");
+                    return false;
+                }
+
                 return true;
             }
             break;

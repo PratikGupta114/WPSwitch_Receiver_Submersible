@@ -148,6 +148,13 @@ public:
      */
     esp_err_t writeUint8(const char *key, uint8_t value);
 
+    // Schedule entry NVS methods
+    esp_err_t getScheduleEntry(uint8_t index, ScheduleEntry &entry);
+    esp_err_t saveScheduleEntry(uint8_t index, const ScheduleEntry &entry);
+    esp_err_t eraseScheduleEntry(uint8_t index);
+    bool getSchedulesEnabled(bool &enabled);
+    esp_err_t setSchedulesEnabled(bool enabled);
+
     // other operations
     bool clearCredentials();
     bool clearAllStoredParams();

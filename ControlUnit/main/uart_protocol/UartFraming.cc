@@ -75,11 +75,11 @@ esp_err_t uart_framing_encode(const uint8_t *input, size_t input_len,
         return ESP_ERR_INVALID_ARG;
     }
 
-    ESP_LOGI(TAG, "encode: Input %d bytes", input_len);
+    ESP_LOGD(TAG, "encode: Input %d bytes", input_len);
 
     // Calculate CRC32 of input data
     uint32_t crc = uart_framing_crc32(input, input_len);
-    ESP_LOGI(TAG, "encode: CRC32 calculated: 0x%08X", crc);
+    ESP_LOGD(TAG, "encode: CRC32 calculated: 0x%08X", crc);
 
     // Create temporary buffer with data + CRC32
     uint8_t temp_buffer[MAX_PACKET_SIZE];
@@ -92,7 +92,7 @@ esp_err_t uart_framing_encode(const uint8_t *input, size_t input_len,
     memcpy(temp_buffer + input_len, &crc, CRC32_SIZE);
 
     size_t total_len = input_len + CRC32_SIZE;
-    ESP_LOGI(TAG, "encode: Data + CRC32: %d bytes", total_len);
+    ESP_LOGD(TAG, "encode: Data + CRC32: %d bytes", total_len);
 
     // COBS encode using C++ API
     std::span<const uint8_t> input_span(temp_buffer, total_len);
@@ -105,7 +105,7 @@ esp_err_t uart_framing_encode(const uint8_t *input, size_t input_len,
     }
 
     *output_len = encoded_len;  // encode_packet already includes delimiter
-    ESP_LOGI(TAG, "encode: COBS encoded: %d bytes (includes delimiter)", encoded_len);
+    ESP_LOGD(TAG, "encode: COBS encoded: %d bytes (includes delimiter)", encoded_len);
 
     return ESP_OK;
 }
@@ -117,7 +117,7 @@ esp_err_t uart_framing_decode(const uint8_t *input, size_t input_len,
         return ESP_ERR_INVALID_ARG;
     }
 
-    ESP_LOGI(TAG, "decode: Input %d bytes (COBS encoded)", input_len);
+    ESP_LOGD(TAG, "decode: Input %d bytes (COBS encoded)", input_len);
 
     // COBS decode using C++ API
     uint8_t temp_buffer[MAX_PACKET_SIZE];
@@ -136,7 +136,7 @@ esp_err_t uart_framing_decode(const uint8_t *input, size_t input_len,
         return ESP_ERR_INVALID_SIZE;
     }
 
-    ESP_LOGI(TAG, "decode: COBS decoded: %d bytes", decoded_len);
+    ESP_LOGD(TAG, "decode: COBS decoded: %d bytes", decoded_len);
 
     // Extract CRC32 (last 4 bytes)
     uint32_t received_crc;
@@ -176,7 +176,7 @@ esp_err_t uart_framing_decode(const uint8_t *input, size_t input_len,
         return ESP_ERR_INVALID_CRC;
     }
 
-    ESP_LOGI(TAG, "decode: CRC32 OK, payload: %d bytes", payload_len);
+    ESP_LOGD(TAG, "decode: CRC32 OK, payload: %d bytes", payload_len);
 
     // Copy payload to output
     memcpy(output, temp_buffer, payload_len);

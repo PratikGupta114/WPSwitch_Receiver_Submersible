@@ -1427,6 +1427,49 @@ esp_err_t NVSManager::writeUint8(const char *key, uint8_t value)
     return ESP_OK;
 }
 
+esp_err_t NVSManager::getScheduleEntry(uint8_t index, ScheduleEntry &entry)
+{
+    if (this->nvsInitSuccess == false)
+    {
+        return ESP_ERR_NVS_NOT_INITIALIZED;
+    }
+    char key[16];
+    snprintf(key, sizeof(key), "sched_%u", index);
+
+    nvs_handle handle;
+    esp_err_t result = nvs_open(NVS_RECEIVER_DEVICE_PARAMS_NAMESPACE, NVS_READONLY, &handle);
+    if (result != ESP_OK)
+        return result;
+
+    size_t required_size = sizeof(ScheduleEntry);
+    result = nvs_get_blob(handle, key, &entry, &required_size);
+    nvs_close(handle);
+    return result;
+}
+
+esp_err_t NVSManager::saveScheduleEntry(uint8_t index, const ScheduleEntry &entry)
+{
+    if (this->nvsInitSuccess == false)
+    {
+        return ESP_ERR_NVS_NOT_INITIALIZED;
+    }
+    char key[16];
+    snprintf(key, sizeof(key), "sched_%u", index);
+
+    nvs_handle handle;
+    esp_err_t result = nvs_open(NVS_RECEIVER_DEVICE_PARAMS_NAMESPACE, NVS_READWRITE, &handle);
+    if (result != ESP_OK)
+        return result;
+
+    result = nvs_set_blob(handle, key, &entry, sizeof(ScheduleEntry));
+    if (result == ESP_OK)
+    {
+        result = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return result;
+}
+
 bool NVSManager::setPrimingPeriodMs(uint32_t milliseconds)
 {
     // Validation: Reject unreasonable values (e.g. > 10 minutes = 600,000 ms)
@@ -1509,4 +1552,38 @@ bool NVSManager::getPrimingPeriodMs(uint32_t &milliseconds)
     }
 
     return true;
+}
+
+esp_err_t NVSManager::eraseScheduleEntry(uint8_t index)
+{
+    if (this->nvsInitSuccess == false)
+    {
+        return ESP_ERR_NVS_NOT_INITIALIZED;
+    }
+    char key[16];
+    snprintf(key, sizeof(key), "sched_%u", index);
+
+    nvs_handle handle;
+    esp_err_t result = nvs_open(NVS_RECEIVER_DEVICE_PARAMS_NAMESPACE, NVS_READWRITE, &handle);
+    if (result != ESP_OK)
+        return result;
+
+    result = nvs_erase_key(handle, key);
+    if (result == ESP_OK)
+    {
+        result = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return result;
+}
+
+bool NVSManager::getSchedulesEnabled(bool &enabled)
+{
+    enabled = readBool("sched_glob_en", true);
+    return true;
+}
+
+esp_err_t NVSManager::setSchedulesEnabled(bool enabled)
+{
+    return writeBool("sched_glob_en", enabled);
 }

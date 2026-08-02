@@ -278,6 +278,9 @@ typedef enum server_to_device_request_type
     // This request is targetted to the receiver device to obtain the lockout configuration
     REQUEST_TYPE_LOCKOUT_CONFIGURATION,
 
+    // This request is targetted to the receiver device to obtain the schedules configuration
+    REQUEST_TYPE_SCHEDULES = 0x4C,
+
     // -------------------------------------------------------------------------------------
     // Command types that target the transmitter device.
     // -------------------------------------------------------------------------------------
@@ -371,6 +374,12 @@ typedef enum server_to_device_command_type
     // This command is targetted for the receiver device to enable or disable the lockout feature
     COMMAND_TYPE_ENABLE_LOCKOUT_FEATURE,
 
+    // This command is targetted for the receiver device to update schedule settings
+    COMMAND_TYPE_UPDATE_SCHEDULES = 0xA8,
+
+    // This command is targetted for the receiver device to enable or disable scheduled runs globally
+    COMMAND_TYPE_SET_SCHEDULES_ENABLED = 0xA9,
+
     COMMAND_TYPE_INVALID,
 
 } DeviceCommandType;
@@ -394,6 +403,8 @@ typedef enum pump_stop_reason
     PUMP_STOP_REASON_WATER_LEVEL_REACHED,
     PUMP_STOP_REASON_STALL_DETECTED,
     PUMP_STOP_REASON_CONFIG_MODE,
+    PUMP_STOP_REASON_SCHEDULED_DURATION_ELAPSED,
+    PUMP_STOP_REASON_SCHEDULED_TARGET_REACHED,
     PUMP_STOP_REASON_UNKNOWN,
 } PumpStopReason;
 
@@ -416,6 +427,20 @@ typedef struct last_pump_run_meta_data
     PumpStopReason stopReason;
 } LastPumpRunMetaData;
 
+// Compact NVS-stored schedule entry (10 bytes per schedule)
+typedef struct schedule_entry_t
+{
+    uint8_t  flags;            // bit0=enabled, bit1-2=repeat_mode (0=ONCE, 1=DAILY, 2=CUSTOM_DAYS), bit3=stop_type (0=WATER_LEVEL, 1=DURATION), bit4=skip_next
+    uint8_t  hour;             // 0-23 (IST)
+    uint8_t  minute;           // 0-59 (IST)
+    uint8_t  days_of_week;     // bitmask: Mon=0x01, Tue=0x02, Wed=0x04, Thu=0x08, Fri=0x10, Sat=0x20, Sun=0x40
+    uint8_t  target_wl;        // stop pump at this % (50-99, default=maxWaterLevelToStop)
+    uint8_t  duration_min;     // duration in minutes (1-120), 0xFF if stop_type == WATER_LEVEL
+    uint16_t last_trigger_day; // days since epoch (for ONCE mode dedup)
+    uint8_t  skip_above_wl;    // skip run if current level >= this % (50-99, default=maxWaterLevelToStop)
+    uint8_t  reserved;         // future expansion byte
+} __attribute__((packed, aligned(1))) ScheduleEntry;
+
 static const char *pumpStopReasonToString(PumpStopReason reason) __attribute__((unused));
 static const char *pumpStopReasonToString(PumpStopReason reason)
 {
@@ -431,6 +456,10 @@ static const char *pumpStopReasonToString(PumpStopReason reason)
         return "stall_detected";
     case PUMP_STOP_REASON_CONFIG_MODE:
         return "config_mode";
+    case PUMP_STOP_REASON_SCHEDULED_DURATION_ELAPSED:
+        return "scheduled_duration_elapsed";
+    case PUMP_STOP_REASON_SCHEDULED_TARGET_REACHED:
+        return "scheduled_target_reached";
     default:
         return "unknown";
     }
@@ -470,6 +499,12 @@ typedef enum device_event_type
     EVENT_TYPE_OTA_PROGRESS,
     EVENT_TYPE_OTA_COMPLETED,
     EVENT_TYPE_OTA_FAILED,
+    // Schedule Events (0x95 - 0x99)
+    EVENT_TYPE_SCHEDULED_PUMP_START = 0x95,
+    EVENT_TYPE_SCHEDULED_PUMP_COMPLETE = 0x96,
+    EVENT_TYPE_SCHEDULED_SKIPPED = 0x97,
+    EVENT_TYPE_SCHEDULE_EXPIRED = 0x98,
+    EVENT_TYPE_SCHEDULED_MISSED = 0x99,
 } DeviceEventType;
 
 typedef enum event_verbosity_level
@@ -498,6 +533,8 @@ static DeviceRequestType numberToDeviceRequestType(uint8_t number)
         return REQUEST_TYPE_LAST_PUMP_RUN_METADATA;
     case (uint8_t)REQUEST_TYPE_LOCKOUT_CONFIGURATION:
         return REQUEST_TYPE_LOCKOUT_CONFIGURATION;
+    case (uint8_t)REQUEST_TYPE_SCHEDULES:
+        return REQUEST_TYPE_SCHEDULES;
     case (uint8_t)REQUEST_TYPE_TRANSMITTER_APP_INFO:
         return REQUEST_TYPE_TRANSMITTER_APP_INFO;
     case (uint8_t)REQUEST_TYPE_TRANSMITTER_DEVICE_INFO:
@@ -552,6 +589,10 @@ static DeviceCommandType numberToDeviceCommandType(uint8_t number)
         return COMMAND_TYPE_RECALIBRATE;
     case (uint8_t)COMMAND_TYPE_ENABLE_LOCKOUT_FEATURE:
         return COMMAND_TYPE_ENABLE_LOCKOUT_FEATURE;
+    case (uint8_t)COMMAND_TYPE_UPDATE_SCHEDULES:
+        return COMMAND_TYPE_UPDATE_SCHEDULES;
+    case (uint8_t)COMMAND_TYPE_SET_SCHEDULES_ENABLED:
+        return COMMAND_TYPE_SET_SCHEDULES_ENABLED;
     default:
         return COMMAND_TYPE_INVALID;
     }
@@ -602,6 +643,10 @@ static const char *deviceCommandTypeToString(DeviceCommandType commandType)
         return "Recalibrate Command";
     case COMMAND_TYPE_ENABLE_LOCKOUT_FEATURE:
         return "Enable Lockout Feature Command";
+    case COMMAND_TYPE_UPDATE_SCHEDULES:
+        return "Update Schedules Command";
+    case COMMAND_TYPE_SET_SCHEDULES_ENABLED:
+        return "Set Schedules Enabled Command";
     case COMMAND_TYPE_INVALID:
         return "Invalid Command";
     }
@@ -631,6 +676,8 @@ static const char *deviceRequestTypeToString(DeviceRequestType requestType)
         return "Last Pump Run Metadata Request";
     case REQUEST_TYPE_LOCKOUT_CONFIGURATION:
         return "Lockout Configuration Request";
+    case REQUEST_TYPE_SCHEDULES:
+        return "Schedules Request";
     case REQUEST_TYPE_INVALID:
         return "Invalid Request";
     }
