@@ -695,6 +695,10 @@ static const char *deviceRequestTypeToString(DeviceRequestType requestType)
         return "Lockout Configuration Request";
     case REQUEST_TYPE_SCHEDULES:
         return "Schedules Request";
+    case REQUEST_TYPE_FULL_DEVICE_CONFIG:
+        return "Full Device Configuration Request";
+    case REQUEST_TYPE_FULL_DEVICE_STATE:
+        return "Full Device State Request";
     case REQUEST_TYPE_INVALID:
         return "Invalid Request";
     }

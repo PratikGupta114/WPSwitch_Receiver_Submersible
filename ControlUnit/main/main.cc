@@ -1191,42 +1191,6 @@ void app_main(void)
     pumpController.setPumpStateChangedCallback([&](bool running) {
         systemTaskManager.setPumpState(running);
     });
-    otaManager.setOnOTAUpdateCheckAllowedListener(
-        [&]() -> bool
-        {
-            if (switchingUnitManager.getCurrentMotorState() == ON)
-            {
-                ESP_LOGW(TAG, "OTA update available but pump is currently running. Enqueuing OTA update in priority queue for retry.");
-                systemTaskManager.enqueueTask(TASK_TYPE_OTA_UPDATE, PRIORITY_OTA_UPDATE, [&]() {
-                    otaManager.triggerUpdateCheck();
-                });
-                return false;
-            }
-
-            uint8_t currentLevel = 0;
-            SensorData *data = nullptr;
-            if (sensorDataRepo.getSensorData(data) == DATA_FETCH_SUCCESS && data != nullptr)
-            {
-                currentLevel = data->waterLevel;
-                free(data);
-            }
-            else
-            {
-                currentLevel = waterLevelMedianFilter.isReady() ? waterLevelMedianFilter.getFilteredLevel() : 0;
-            }
-
-            if (currentLevel < 10)
-            {
-                ESP_LOGW(TAG, "OTA update available but water level (%d%%) is below 10%% safety threshold (THRES). Enqueuing OTA update in priority queue for retry.", currentLevel);
-                systemTaskManager.enqueueTask(TASK_TYPE_OTA_UPDATE, PRIORITY_OTA_UPDATE, [&]() {
-                    otaManager.triggerUpdateCheck();
-                });
-                return false;
-            }
-
-            ESP_LOGI(TAG, "OTA update conditions met (Pump OFF, Water Level %d%% >= 10%%). Allowing OTA update to proceed.", currentLevel);
-            return true;
-        });
     ScheduleManager scheduleManager(
         pumpController,
         sensorDataRepo,
@@ -2427,12 +2391,14 @@ void app_main(void)
             // Rule 1: Check if the water pump is currently active
             if (peripheralManager.getCurrentMotorState() == ON)
             {
-                ESP_LOGW(TAG, "OTA update available but pump is currently running. Postponing OTA update.");
+                ESP_LOGW(TAG, "OTA update available but pump is currently running. Enqueuing OTA update in priority queue for retry.");
+                systemTaskManager.enqueueTask(TASK_TYPE_OTA_UPDATE, PRIORITY_OTA_UPDATE, [&]() {
+                    otaManager.triggerUpdateCheck();
+                });
                 return false; // Prevent OTA update while pump is running
             }
 
             // Rule 2: Check if water level is below the 25% safety threshold
-            // (15% safety buffer above 10% auto-start threshold to prevent pump start during 30-90s OTA window)
             uint8_t currentLevel = 0;
             SensorData *data = nullptr;
             if (sensorDataRepo.getSensorData(data) == DATA_FETCH_SUCCESS && data != nullptr)
@@ -2447,7 +2413,10 @@ void app_main(void)
 
             if (currentLevel < 25)
             {
-                ESP_LOGW(TAG, "OTA update available but water level (%d%%) is below 25%% safety threshold. Postponing OTA update.", currentLevel);
+                ESP_LOGW(TAG, "OTA update available but water level (%d%%) is below 25%% safety threshold. Enqueuing OTA update in priority queue for retry.", currentLevel);
+                systemTaskManager.enqueueTask(TASK_TYPE_OTA_UPDATE, PRIORITY_OTA_UPDATE, [&]() {
+                    otaManager.triggerUpdateCheck();
+                });
                 return false;
             }
 
