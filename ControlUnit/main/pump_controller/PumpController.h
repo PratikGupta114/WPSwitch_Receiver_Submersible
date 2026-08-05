@@ -149,6 +149,7 @@ public:
 
     void setMedianFilter(WaterLevelMedianFilter *filter);
     void setOtaStatusCallback(std::function<bool()> callback);
+    void setPumpStateChangedCallback(std::function<void(bool)> callback);
     void setRecalibrationMode(bool enable);
     bool isRecalibrationMode() const;
 
@@ -240,6 +241,7 @@ private:
 
     WaterLevelMedianFilter *medianFilter;
     std::function<bool()> otaStatusCallback;
+    std::function<void(bool)> pumpStateChangedCallback;
 
     // EMA smoothing factor (alpha)
     static constexpr float EMA_ALPHA = 0.3f;

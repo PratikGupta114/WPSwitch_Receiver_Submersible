@@ -390,12 +390,26 @@ void ScheduleManager::updateSchedules(const cJSON *schedulesJson)
     }
     else if (cJSON_IsObject(schedulesJson))
     {
+        // 1. Check for master schedulesEnabled toggle
+        const cJSON *masterEnabledItem = cJSON_GetObjectItem(schedulesJson, "schedulesEnabled");
+        if (masterEnabledItem == nullptr)
+        {
+            masterEnabledItem = cJSON_GetObjectItem(schedulesJson, "enabled");
+        }
+        if (masterEnabledItem != nullptr && cJSON_IsBool(masterEnabledItem))
+        {
+            bool enableState = cJSON_IsTrue(masterEnabledItem);
+            setSchedulesEnabled(enableState);
+            ESP_LOGI(TAG, "Updated master schedulesEnabled to %s via MQTT payload", enableState ? "true" : "false");
+        }
+
+        // 2. Extract schedules array if present
         arr = cJSON_GetObjectItem(schedulesJson, "schedules");
     }
 
     if (arr == nullptr || !cJSON_IsArray(arr))
     {
-        ESP_LOGE(TAG, "Invalid schedules JSON: expected array or object with 'schedules' array");
+        ESP_LOGI(TAG, "No schedules array provided in payload, or payload updated master toggle only");
         return;
     }
 

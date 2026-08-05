@@ -95,7 +95,9 @@ done
 # ── Source ESP-IDF environment ───────────────────────────────────────────────
 
 if ! command -v idf.py &> /dev/null; then
-    if [ -f "$HOME/esp/esp-idf-v6.0.1/export.sh" ]; then
+    if [ -f "$HOME/esp/esp-idf-v6.0.2/export.sh" ]; then
+        . "$HOME/esp/esp-idf-v6.0.2/export.sh" > /dev/null 2>&1
+    elif [ -f "$HOME/esp/esp-idf-v6.0.1/export.sh" ]; then
         . "$HOME/esp/esp-idf-v6.0.1/export.sh" > /dev/null 2>&1
     elif [ -f "$HOME/esp/esp-idf/export.sh" ]; then
         . "$HOME/esp/esp-idf/export.sh" > /dev/null 2>&1

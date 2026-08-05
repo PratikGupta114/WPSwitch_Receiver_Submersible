@@ -121,6 +121,10 @@ DataFetchResult SensorDataRepo::getSensorData(SensorData *&currentSensorData) {
 
     currentSensorData->checksum = getChecksum(currentSensorData); // Pass by pointer
 
+    ESP_LOGI(TAG, "getSensorData: success | waterLevel=%d, temp=%d, humidity=%d, seq=%" PRIu64 ", ageMs=%" PRIu64,
+             currentSensorData->waterLevel, currentSensorData->temperatureCelsius, currentSensorData->humidity,
+             currentSensorData->sequenceNumber, getDataAgeMillis());
+
     return DATA_FETCH_SUCCESS;
 }
 

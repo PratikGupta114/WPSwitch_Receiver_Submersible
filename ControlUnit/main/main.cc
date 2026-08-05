@@ -28,6 +28,7 @@
 #include "ledIndication/LedIndication.h"
 #include "peripherals/I2CManager.h"
 #include "utils/HeapMonitor.h"
+#include "utils/SystemTaskManager.h"
 #include "filters/WaterLevelMedianFilter.h"
 #include "filters/WaterLevelKalmanFilter.h"
 #include "switching_unit/SwitchingUnitManager.h"
@@ -134,6 +135,7 @@ static bool initialTimeSyncFromRTC = false;
 
 LedIndication ledIndication;
 NVSManager nvs;
+SystemTaskManager systemTaskManager(10);
 
 // Placeholder initial values, these should be read from NVS in app_main
 // and then updated in pumpController via its update methods.
@@ -1186,6 +1188,45 @@ void app_main(void)
     pumpController.setOtaStatusCallback([&]() -> bool {
         return otaManager.isOTAUpdateRunning();
     });
+    pumpController.setPumpStateChangedCallback([&](bool running) {
+        systemTaskManager.setPumpState(running);
+    });
+    otaManager.setOnOTAUpdateCheckAllowedListener(
+        [&]() -> bool
+        {
+            if (switchingUnitManager.getCurrentMotorState() == ON)
+            {
+                ESP_LOGW(TAG, "OTA update available but pump is currently running. Enqueuing OTA update in priority queue for retry.");
+                systemTaskManager.enqueueTask(TASK_TYPE_OTA_UPDATE, PRIORITY_OTA_UPDATE, [&]() {
+                    otaManager.triggerUpdateCheck();
+                });
+                return false;
+            }
+
+            uint8_t currentLevel = 0;
+            SensorData *data = nullptr;
+            if (sensorDataRepo.getSensorData(data) == DATA_FETCH_SUCCESS && data != nullptr)
+            {
+                currentLevel = data->waterLevel;
+                free(data);
+            }
+            else
+            {
+                currentLevel = waterLevelMedianFilter.isReady() ? waterLevelMedianFilter.getFilteredLevel() : 0;
+            }
+
+            if (currentLevel < 10)
+            {
+                ESP_LOGW(TAG, "OTA update available but water level (%d%%) is below 10%% safety threshold (THRES). Enqueuing OTA update in priority queue for retry.", currentLevel);
+                systemTaskManager.enqueueTask(TASK_TYPE_OTA_UPDATE, PRIORITY_OTA_UPDATE, [&]() {
+                    otaManager.triggerUpdateCheck();
+                });
+                return false;
+            }
+
+            ESP_LOGI(TAG, "OTA update conditions met (Pump OFF, Water Level %d%% >= 10%%). Allowing OTA update to proceed.", currentLevel);
+            return true;
+        });
     ScheduleManager scheduleManager(
         pumpController,
         sensorDataRepo,
@@ -2753,6 +2794,136 @@ void app_main(void)
                 return true;
             }
             break;
+            case COMMAND_TYPE_FULL_DEVICE_CONFIG_UPDATE:
+            {
+                if (value == NULL)
+                {
+                    ESP_LOGE(TAG, "COMMAND_TYPE_FULL_DEVICE_CONFIG_UPDATE: missing JSON payload");
+                    return false;
+                }
+
+                cJSON *rootJson = (cJSON *)value;
+                ESP_LOGI(TAG, "Executing atomic full device configuration update");
+
+                cJSON *configObj = cJSON_GetObjectItem(rootJson, "value");
+                if (configObj == NULL || !cJSON_IsObject(configObj))
+                {
+                    configObj = rootJson;
+                }
+
+                bool anyApplied = false;
+
+                // 1. minWaterLevel (uint8_t)
+                cJSON *minWlItem = cJSON_GetObjectItem(configObj, "minWaterLevel");
+                if (minWlItem != NULL && cJSON_IsNumber(minWlItem))
+                {
+                    uint8_t level = (uint8_t)minWlItem->valueint;
+                    if (nvsManager.setMinWaterLevelToStartPump(level))
+                    {
+                        pumpController.updateMinWaterLevelToStartPump(level);
+                        ESP_LOGI(TAG, "Updated min water level to start pump: %d%%", level);
+                        anyApplied = true;
+                    }
+                }
+
+                // 2. maxWaterLevel (uint8_t)
+                cJSON *maxWlItem = cJSON_GetObjectItem(configObj, "maxWaterLevel");
+                if (maxWlItem != NULL && cJSON_IsNumber(maxWlItem))
+                {
+                    uint8_t level = (uint8_t)maxWlItem->valueint;
+                    if (nvsManager.setMaxWaterLevelToStopPump(level))
+                    {
+                        pumpController.updateMaxWaterLevelToStopPump(level);
+                        ESP_LOGI(TAG, "Updated max water level to stop pump: %d%%", level);
+                        anyApplied = true;
+                    }
+                }
+
+                // 3. minWaterLevelAllowControl (uint8_t)
+                cJSON *minAllowItem = cJSON_GetObjectItem(configObj, "minWaterLevelAllowControl");
+                if (minAllowItem != NULL && cJSON_IsNumber(minAllowItem))
+                {
+                    uint8_t level = (uint8_t)minAllowItem->valueint;
+                    if (nvsManager.setMinWaterLevelToAllowPumpControl(level))
+                    {
+                        ESP_LOGI(TAG, "Updated min water level allow control: %d%%", level);
+                        anyApplied = true;
+                    }
+                }
+
+                // 4. lockoutEnabled (bool)
+                cJSON *lockoutEnItem = cJSON_GetObjectItem(configObj, "lockoutEnabled");
+                if (lockoutEnItem != NULL && cJSON_IsBool(lockoutEnItem))
+                {
+                    bool enabled = cJSON_IsTrue(lockoutEnItem);
+                    if (pumpController.setLockoutFeatureEnabled(enabled) == ESP_OK)
+                    {
+                        ESP_LOGI(TAG, "Updated lockout feature enabled: %s", enabled ? "true" : "false");
+                        anyApplied = true;
+                    }
+                }
+
+                // 5. lockoutDuration / lockoutDurationMs (uint32_t)
+                cJSON *durationMsItem = cJSON_GetObjectItem(configObj, "lockoutDurationMs");
+                cJSON *durationMinItem = cJSON_GetObjectItem(configObj, "lockoutDuration");
+                if (durationMsItem != NULL && cJSON_IsNumber(durationMsItem))
+                {
+                    uint32_t ms = (uint32_t)durationMsItem->valueint;
+                    if (nvsManager.setManualLockoutDurationMs(ms) == ESP_OK)
+                    {
+                        pumpController.updateManualLockoutDuration(ms);
+                        ESP_LOGI(TAG, "Updated lockout duration: %" PRIu32 " ms", ms);
+                        anyApplied = true;
+                    }
+                }
+                else if (durationMinItem != NULL && cJSON_IsNumber(durationMinItem))
+                {
+                    uint32_t ms = (uint32_t)durationMinItem->valueint * 60000;
+                    if (nvsManager.setManualLockoutDurationMs(ms) == ESP_OK)
+                    {
+                        pumpController.updateManualLockoutDuration(ms);
+                        ESP_LOGI(TAG, "Updated lockout duration: %" PRIu32 " ms (%d mins)", ms, durationMinItem->valueint);
+                        anyApplied = true;
+                    }
+                }
+
+                // 6. calibrationMode (bool)
+                cJSON *calibItem = cJSON_GetObjectItem(configObj, "calibrationMode");
+                if (calibItem != NULL && cJSON_IsBool(calibItem))
+                {
+                    bool enable = cJSON_IsTrue(calibItem);
+                    pumpController.setRecalibrationMode(enable);
+                    ESP_LOGI(TAG, "Updated calibration mode: %s", enable ? "true" : "false");
+                    anyApplied = true;
+                }
+
+                // 7. dataReceptionTimeout (uint32_t)
+                cJSON *drtItem = cJSON_GetObjectItem(configObj, "dataReceptionTimeout");
+                if (drtItem != NULL && cJSON_IsNumber(drtItem))
+                {
+                    uint32_t timeoutVal = (uint32_t)drtItem->valueint;
+                    if (nvsManager.setDataReceptionTimeout(timeoutVal))
+                    {
+                        ESP_LOGI(TAG, "Updated data reception timeout: %" PRIu32, timeoutVal);
+                        anyApplied = true;
+                    }
+                }
+
+                // 8. primingPeriodMs (uint32_t)
+                cJSON *primingItem = cJSON_GetObjectItem(configObj, "primingPeriodMs");
+                if (primingItem != NULL && cJSON_IsNumber(primingItem))
+                {
+                    uint32_t primingVal = (uint32_t)primingItem->valueint;
+                    if (nvsManager.setPrimingPeriodMs(primingVal))
+                    {
+                        ESP_LOGI(TAG, "Updated priming period: %" PRIu32 " ms", primingVal);
+                        anyApplied = true;
+                    }
+                }
+
+                return anyApplied;
+            }
+            break;
             case COMMAND_TYPE_RESET_RECEIVER_DEVICE:
             {
                 ESP_LOGE(TAG, "Resetting the receiver device upon receiving mqtt command");
@@ -3301,6 +3472,318 @@ void app_main(void)
                 return true;
             }
             break;
+            case REQUEST_TYPE_FULL_DEVICE_CONFIG:
+            {
+                ESP_LOGI(TAG, "Full device configuration query request received");
+                cJSON *root = cJSON_CreateObject();
+                if (root == NULL)
+                {
+                    ESP_LOGE(TAG, "Failed to create JSON object for full device config response");
+                    return false;
+                }
+
+                cJSON_AddNumberToObject(root, "type", REQUEST_TYPE_FULL_DEVICE_CONFIG);
+                cJSON_AddNumberToObject(root, "status", RESPONSE_TYPE_REQUEST_SUCCEEDED);
+
+                cJSON *responseRoot = cJSON_CreateObject();
+
+                // A. config_data (Configuration parameters)
+                cJSON *configDataObj = cJSON_CreateObject();
+
+                SensorData *sensorData = NULL;
+                ESP_LOGI(TAG, "REQUEST_TYPE_FULL_DEVICE_CONFIG: Fetching sensor data...");
+                bool hasSensorData = (sensorDataRepo.getSensorData(sensorData) == DATA_FETCH_SUCCESS) && (sensorData != NULL);
+                ESP_LOGI(TAG, "REQUEST_TYPE_FULL_DEVICE_CONFIG: Sensor data fetch %s | level=%d, temp=%d, humidity=%d",
+                         hasSensorData ? "SUCCESS" : "UNAVAILABLE/NULL",
+                         hasSensorData ? sensorData->waterLevel : 0,
+                         hasSensorData ? sensorData->temperatureCelsius : 0,
+                         hasSensorData ? sensorData->humidity : 0);
+
+                cJSON_AddNumberToObject(configDataObj, "level", hasSensorData ? sensorData->waterLevel : 0);
+                cJSON_AddNumberToObject(configDataObj, "temp", hasSensorData ? sensorData->temperatureCelsius : 0.0);
+                cJSON_AddNumberToObject(configDataObj, "humidity", hasSensorData ? sensorData->humidity : 0.0);
+
+                int pumpStatus = peripheralManager.getCurrentMotorState() == ON ? 1 : 0;
+                cJSON_AddNumberToObject(configDataObj, "pumpStatus", pumpStatus);
+
+                float sppr_value = 0.0f;
+                if (nvsManager.getKalmanStateXHat(sppr_value))
+                {
+                    cJSON_AddNumberToObject(configDataObj, "sppr", (int)sppr_value);
+                }
+                else
+                {
+                    cJSON_AddNumberToObject(configDataObj, "sppr", 15);
+                }
+
+                uint8_t minWaterLevel = 0, maxWaterLevel = 0;
+                if (nvsManager.getMinWaterLevelToStartPump(minWaterLevel))
+                {
+                    cJSON_AddNumberToObject(configDataObj, "minWaterLevel", minWaterLevel);
+                }
+                if (nvsManager.getMaxWaterLevelToStopPump(maxWaterLevel))
+                {
+                    cJSON_AddNumberToObject(configDataObj, "maxWaterLevel", maxWaterLevel);
+                }
+
+                uint8_t minAllow = 0;
+                if (nvsManager.getMinWaterLevelToAllowPumpControl(minAllow))
+                {
+                    cJSON_AddNumberToObject(configDataObj, "minWaterLevelAllowControl", minAllow);
+                }
+
+                uint32_t drt = 30;
+                if (nvsManager.getDataReceptionTimeout(drt))
+                {
+                    cJSON_AddNumberToObject(configDataObj, "dataReceptionTimeout", drt);
+                }
+
+                uint32_t primingMs = 0;
+                if (nvsManager.getPrimingPeriodMs(primingMs))
+                {
+                    cJSON_AddNumberToObject(configDataObj, "primingPeriodMs", primingMs);
+                }
+
+                // Lockout Status
+                LockoutInfo lockoutInfo = pumpController.getLockoutStatus();
+                cJSON *lockoutRoot = cJSON_CreateObject();
+                cJSON_AddNumberToObject(lockoutRoot, "isActive", lockoutInfo.isActive ? 1 : 0);
+                if (lockoutInfo.isActive)
+                {
+                    cJSON_AddNumberToObject(lockoutRoot, "startedAt", lockoutInfo.startedAtMillis);
+                    cJSON_AddNumberToObject(lockoutRoot, "elapsed", lockoutInfo.elapsedMillis);
+                    cJSON_AddNumberToObject(lockoutRoot, "endsAt", lockoutInfo.endsAtMillis);
+                }
+                cJSON_AddItemToObject(configDataObj, "lockout", lockoutRoot);
+
+                // Calibration Mode
+                bool isCalibrationMode = pumpController.isRecalibrationMode();
+                cJSON_AddBoolToObject(configDataObj, "calibrationMode", isCalibrationMode);
+
+                // Lockout Configuration
+                LockoutConfiguration lockoutConfig = pumpController.getLockoutConfiguration();
+                cJSON *lockoutConfigRoot = cJSON_CreateObject();
+                cJSON_AddBoolToObject(lockoutConfigRoot, "lockout_feature_enabled", lockoutConfig.lockoutFeatureEnabled);
+                cJSON_AddNumberToObject(lockoutConfigRoot, "lockout_duration_ms", lockoutConfig.lockoutDurationMs);
+                cJSON_AddBoolToObject(lockoutConfigRoot, "lockout_currently_active", lockoutConfig.lockoutCurrentlyActive);
+                cJSON_AddNumberToObject(lockoutConfigRoot, "lockout_trigger_time", lockoutConfig.lockoutTriggerTime);
+                cJSON_AddNumberToObject(lockoutConfigRoot, "lockout_clear_time", lockoutConfig.lockoutClearTime);
+                cJSON_AddNumberToObject(lockoutConfigRoot, "timestamp", lockoutConfig.timestamp);
+                cJSON_AddItemToObject(configDataObj, "lockoutConfig", lockoutConfigRoot);
+
+                // Schedules Master State & Schedules Array
+                cJSON_AddBoolToObject(configDataObj, "schedulesEnabled", scheduleManager.isSchedulesEnabled());
+                cJSON *schedulesArr = scheduleManager.getSchedulesJson();
+                if (schedulesArr != NULL)
+                {
+                    cJSON_AddItemToObject(configDataObj, "schedules", schedulesArr);
+                }
+
+                cJSON_AddItemToObject(responseRoot, "config_data", configDataObj);
+
+                // B. device_data (Appended real-time device metadata)
+                cJSON *deviceDataObj = cJSON_CreateObject();
+
+                // 1. Connected WiFi SSID & RSSI
+                char *connResultHolder = NULL;
+                if (wifiManager.getApConnectionStatusInJson(connResultHolder) && connResultHolder != NULL)
+                {
+                    cJSON *connRoot = cJSON_Parse(connResultHolder);
+                    if (connRoot != NULL)
+                    {
+                        cJSON *ssidItem = cJSON_GetObjectItem(connRoot, "ssid");
+                        if (ssidItem && cJSON_IsString(ssidItem)) {
+                            cJSON_AddStringToObject(deviceDataObj, "ssid", ssidItem->valuestring);
+                        }
+                        cJSON *rssiItem = cJSON_GetObjectItem(connRoot, "rssi");
+                        if (rssiItem && cJSON_IsNumber(rssiItem)) {
+                            cJSON_AddNumberToObject(deviceDataObj, "rssi", rssiItem->valueint);
+                        }
+                        cJSON_Delete(connRoot);
+                    }
+                    free(connResultHolder);
+                }
+
+                // 2. Model Name
+                esp_chip_info_t chipInfo;
+                esp_chip_info(&chipInfo);
+                cJSON_AddStringToObject(deviceDataObj, "chipModel", chipModelToString(chipInfo.model));
+
+                // 4. Firmware Version
+                const esp_app_desc_t *appDesc = esp_app_get_description();
+                cJSON_AddStringToObject(deviceDataObj, "appVersion", appDesc->version);
+
+                // 5. Server Connection
+                cJSON_AddBoolToObject(deviceDataObj, "mqttConnected", mqttManager.isConnected());
+
+                // 6. Uptime
+                int64_t uptimeMillis = (esp_timer_get_time() / (int64_t)1000);
+                cJSON_AddNumberToObject(deviceDataObj, "uptimeMillis", uptimeMillis);
+
+                // 7. Device ID
+                char deviceID[15];
+                getDeviceID(deviceID, 15);
+                cJSON_AddStringToObject(deviceDataObj, "deviceID", deviceID);
+
+                // 8. Free Memory
+                size_t freeHeap, minFreeHeap, largestBlock;
+                HeapMonitor::getHeapInfo(freeHeap, minFreeHeap, largestBlock);
+                cJSON_AddNumberToObject(deviceDataObj, "freeHeap", (int)freeHeap);
+
+                cJSON_AddItemToObject(responseRoot, "device_data", deviceDataObj);
+
+                cJSON_AddItemToObject(root, "response", responseRoot);
+
+                responseStringHolder = cJSON_PrintUnformatted(root);
+                cJSON_Delete(root);
+
+                if (hasSensorData && sensorData != NULL)
+                {
+                    free(sensorData);
+                }
+
+                if (responseStringHolder == NULL)
+                {
+                    ESP_LOGE(TAG, "Failed to serialize full device config response JSON");
+                    return false;
+                }
+
+                ESP_LOGI(TAG, "Full device config response generated successfully | Payload size: %zu bytes", strlen(responseStringHolder));
+                return true;
+            }
+            break;
+            case REQUEST_TYPE_FULL_DEVICE_STATE:
+            {
+                ESP_LOGI(TAG, "Full device state query request received");
+                cJSON *root = cJSON_CreateObject();
+                if (root == NULL)
+                {
+                    ESP_LOGE(TAG, "Failed to create JSON object for full device state response");
+                    return false;
+                }
+
+                cJSON_AddNumberToObject(root, "type", REQUEST_TYPE_FULL_DEVICE_STATE);
+                cJSON_AddNumberToObject(root, "status", RESPONSE_TYPE_REQUEST_SUCCEEDED);
+
+                cJSON *responseRoot = cJSON_CreateObject();
+
+                // 1. App Info
+                cJSON *appDescJson = NULL;
+                if (otaManager.getCurrentAppDescription(appDescJson) && appDescJson != NULL)
+                {
+                    cJSON_AddItemToObject(responseRoot, "appInfo", appDescJson);
+                }
+
+                // 2. Device Info
+                cJSON *devInfoObj = cJSON_CreateObject();
+                char deviceID[15];
+                getDeviceID(deviceID, 15);
+                esp_chip_info_t chipInfo;
+                esp_chip_info(&chipInfo);
+                size_t freeHeap, minFreeHeap, largestBlock;
+                HeapMonitor::getHeapInfo(freeHeap, minFreeHeap, largestBlock);
+                int64_t uptimeMillis = (esp_timer_get_time() / (int64_t)1000);
+
+                cJSON_AddNumberToObject(devInfoObj, "cores", chipInfo.cores);
+                cJSON_AddNumberToObject(devInfoObj, "uptimeMillis", uptimeMillis);
+                cJSON_AddNumberToObject(devInfoObj, "freeHeap", (int)freeHeap);
+                cJSON_AddNumberToObject(devInfoObj, "minFreeHeap", (int)minFreeHeap);
+                cJSON_AddNumberToObject(devInfoObj, "largestBlock", (int)largestBlock);
+                cJSON_AddStringToObject(devInfoObj, "deviceID", deviceID);
+                cJSON_AddStringToObject(devInfoObj, "chipModel", chipModelToString(chipInfo.model));
+                cJSON_AddItemToObject(responseRoot, "deviceInfo", devInfoObj);
+
+                // 3. Connection Info
+                char *connResultHolder = NULL;
+                if (wifiManager.getApConnectionStatusInJson(connResultHolder) && connResultHolder != NULL)
+                {
+                    cJSON *connRoot = cJSON_Parse(connResultHolder);
+                    if (connRoot != NULL)
+                    {
+                        cJSON_AddItemToObject(responseRoot, "connectionInfo", connRoot);
+                    }
+
+                    free(connResultHolder);
+                }
+
+                // 4. Water Level Info
+                cJSON *wlObj = cJSON_CreateObject();
+                SensorData *sensorData = NULL;
+                bool hasSensorData = (sensorDataRepo.getSensorData(sensorData) == DATA_FETCH_SUCCESS) && (sensorData != NULL);
+
+                cJSON_AddNumberToObject(wlObj, "level", hasSensorData ? sensorData->waterLevel : 0);
+                cJSON_AddNumberToObject(wlObj, "temp", hasSensorData ? sensorData->temperatureCelsius : 0.0);
+                cJSON_AddNumberToObject(wlObj, "humidity", hasSensorData ? sensorData->humidity : 0.0);
+
+                int pumpStatus = peripheralManager.getCurrentMotorState() == ON ? 1 : 0;
+                cJSON_AddNumberToObject(wlObj, "pumpStatus", pumpStatus);
+
+                float sppr_value = 0.0f;
+                if (nvsManager.getKalmanStateXHat(sppr_value))
+                {
+                    cJSON_AddNumberToObject(wlObj, "sppr", (int)sppr_value);
+                }
+                else
+                {
+                    cJSON_AddNumberToObject(wlObj, "sppr", 15);
+                }
+
+                uint8_t minWaterLevel = 0, maxWaterLevel = 0;
+                if (nvsManager.getMinWaterLevelToStartPump(minWaterLevel))
+                {
+                    cJSON_AddNumberToObject(wlObj, "minWaterLevel", minWaterLevel);
+                }
+                if (nvsManager.getMaxWaterLevelToStopPump(maxWaterLevel))
+                {
+                    cJSON_AddNumberToObject(wlObj, "maxWaterLevel", maxWaterLevel);
+                }
+
+                LockoutInfo lockoutInfo = pumpController.getLockoutStatus();
+                cJSON *lockoutRoot = cJSON_CreateObject();
+                cJSON_AddNumberToObject(lockoutRoot, "isActive", lockoutInfo.isActive ? 1 : 0);
+                if (lockoutInfo.isActive)
+                {
+                    cJSON_AddNumberToObject(lockoutRoot, "startedAt", lockoutInfo.startedAtMillis);
+                    cJSON_AddNumberToObject(lockoutRoot, "elapsed", lockoutInfo.elapsedMillis);
+                    cJSON_AddNumberToObject(lockoutRoot, "endsAt", lockoutInfo.endsAtMillis);
+                }
+                cJSON_AddItemToObject(wlObj, "lockout", lockoutRoot);
+
+                bool isCalibrationMode = pumpController.isRecalibrationMode();
+                cJSON_AddBoolToObject(wlObj, "calibrationMode", isCalibrationMode);
+
+                cJSON_AddItemToObject(responseRoot, "waterLevelInfo", wlObj);
+
+                // 5. Schedules Info
+                cJSON *schedObj = cJSON_CreateObject();
+                cJSON_AddBoolToObject(schedObj, "schedulesEnabled", scheduleManager.isSchedulesEnabled());
+                cJSON *schedulesArr = scheduleManager.getSchedulesJson();
+                if (schedulesArr != NULL)
+                {
+                    cJSON_AddItemToObject(schedObj, "schedules", schedulesArr);
+                }
+                cJSON_AddItemToObject(responseRoot, "schedules", schedObj);
+
+                cJSON_AddItemToObject(root, "response", responseRoot);
+
+                responseStringHolder = cJSON_PrintUnformatted(root);
+                cJSON_Delete(root);
+
+                if (hasSensorData && sensorData != NULL)
+                {
+                    free(sensorData);
+                }
+
+                if (responseStringHolder == NULL)
+                {
+                    ESP_LOGE(TAG, "Failed to serialize full device state response JSON");
+                    return false;
+                }
+
+                ESP_LOGI(TAG, "Full device state response generated successfully | Payload size: %zu bytes", strlen(responseStringHolder));
+                return true;
+            }
+            break;
             case REQUEST_TYPE_TRANSMITTER_APP_INFO:
             {
                 // TODO- Do this after deployment
@@ -3737,6 +4220,9 @@ void app_main(void)
 
             // Get filtered level
             uint8_t filtered_level = waterLevelMedianFilter.getFilteredLevel();
+
+            // Pass updated water level to systemTaskManager to check for unblocking deferred tasks
+            systemTaskManager.setWaterLevel(filtered_level);
 
             // CRITICAL FIX: Update 7-segment display with noise-filtered water level
             // Rate-limited to max once per 500ms to prevent IDLE task starvation

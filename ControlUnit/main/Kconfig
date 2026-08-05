@@ -744,4 +744,13 @@ menu "WPSwitch Receiver Configuration"
         endmenu
     endmenu
 
+    menu "Logging and Diagnostics"
+        config LOG_MESSAGE_OPTIMIZATION_ENABLED
+            bool "Enable Log Message Optimization (Shortened Log Strings)"
+            default y
+            help
+                When enabled, log messages throughout the project are conditionally shortened
+                and optimized to reduce Flash memory footprint and string formatting overhead.
+    endmenu
+
 endmenu

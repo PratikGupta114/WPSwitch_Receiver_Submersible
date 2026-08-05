@@ -73,6 +73,7 @@ PumpController::PumpController(PeripheralManager &peripheralManager,
       ema_water_level(0.0f),
       medianFilter(nullptr),
       otaStatusCallback(nullptr),
+      pumpStateChangedCallback(nullptr),
       pumpWorkerTaskHandle(NULL)
 {
     memset(stallCheckReadings, 0, sizeof(stallCheckReadings));
@@ -680,6 +681,10 @@ void PumpController::turnWaterPumpOn(uint64_t currentTimestamp, PumpStartReason 
     }
     
     periphManager.setMotorToggleButtonLedState(ON);
+    if (pumpStateChangedCallback)
+    {
+        pumpStateChangedCallback(true);
+    }
 
     pumpStartTimeMs = esp_timer_get_time() / 1000;
     SensorData *data = nullptr;
@@ -966,6 +971,10 @@ void PumpController::turnWaterPumpOff(uint64_t currentTimestamp, PumpStopReason 
             ESP_LOGE(TAG, "sendPumpOff failed: 0x%x", offErr);
         }
         periphManager.setMotorToggleButtonLedState(OFF);
+        if (pumpStateChangedCallback)
+        {
+            pumpStateChangedCallback(false);
+        }
 
         if (pumpMonitoringTimer != NULL)
         {
@@ -2089,6 +2098,11 @@ void PumpController::setMedianFilter(WaterLevelMedianFilter *filter)
 void PumpController::setOtaStatusCallback(std::function<bool()> callback)
 {
     otaStatusCallback = callback;
+}
+
+void PumpController::setPumpStateChangedCallback(std::function<void(bool)> callback)
+{
+    pumpStateChangedCallback = callback;
 }
 
 void PumpController::setRecalibrationMode(bool enable)

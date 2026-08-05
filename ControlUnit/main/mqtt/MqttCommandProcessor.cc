@@ -487,7 +487,10 @@ static void processRequest(const MqttIncomingCmd* cmd) {
 
         // WiFi scan and schedules use dynamic allocation (transfer ownership of response string)
         // All other requests use fixed buffer (copy and free response string)
-        if (requestType == REQUEST_TYPE_RECEIVER_WIFI_SCAN || requestType == REQUEST_TYPE_SCHEDULES) {
+        if (requestType == REQUEST_TYPE_RECEIVER_WIFI_SCAN ||
+            requestType == REQUEST_TYPE_SCHEDULES ||
+            requestType == REQUEST_TYPE_FULL_DEVICE_CONFIG ||
+            requestType == REQUEST_TYPE_FULL_DEVICE_STATE) {
             // Dynamic allocation: Transfer ownership of dynamically allocated response
             // The callback already allocated this memory, we just pass the pointer through
             if (responseLen >= MQTT_CMD_MAX_PAYLOAD_LEN) {
@@ -581,7 +584,7 @@ static void processCommand(const MqttIncomingCmd* cmd) {
     uint32_t* valuePtr = NULL;
     uint8_t valueType = 0xFF;
 
-    if (commandType == COMMAND_TYPE_UPDATE_SCHEDULES) {
+    if (commandType == COMMAND_TYPE_UPDATE_SCHEDULES || commandType == COMMAND_TYPE_FULL_DEVICE_CONFIG_UPDATE) {
         valuePtr = (uint32_t*)messageRoot;
         valueType = 0x03; // cJSON payload
         ESP_LOGI(TAG, "COMMAND received - Type=%d (%s) (cJSON payload)",
@@ -631,7 +634,7 @@ static void processCommand(const MqttIncomingCmd* cmd) {
     cJSON* responseRoot = cJSON_CreateObject();
     if (responseRoot == NULL) {
         ESP_LOGE(TAG, "Failed to create JSON object for command ACK");
-        if (valuePtr != NULL && commandType != COMMAND_TYPE_UPDATE_SCHEDULES) free(valuePtr);
+        if (valuePtr != NULL && commandType != COMMAND_TYPE_UPDATE_SCHEDULES && commandType != COMMAND_TYPE_FULL_DEVICE_CONFIG_UPDATE) free(valuePtr);
         return;
     }
 
@@ -644,7 +647,7 @@ static void processCommand(const MqttIncomingCmd* cmd) {
 
     if (responseString == NULL) {
         ESP_LOGE(TAG, "Failed to serialize command ACK JSON");
-        if (valuePtr != NULL && commandType != COMMAND_TYPE_UPDATE_SCHEDULES) free(valuePtr);
+        if (valuePtr != NULL && commandType != COMMAND_TYPE_UPDATE_SCHEDULES && commandType != COMMAND_TYPE_FULL_DEVICE_CONFIG_UPDATE) free(valuePtr);
         return;
     }
 
@@ -684,7 +687,7 @@ static void processCommand(const MqttIncomingCmd* cmd) {
 
     // Cleanup
     cJSON_free(responseString);
-    if (valuePtr != NULL && commandType != COMMAND_TYPE_UPDATE_SCHEDULES) free(valuePtr);
+    if (valuePtr != NULL && commandType != COMMAND_TYPE_UPDATE_SCHEDULES && commandType != COMMAND_TYPE_FULL_DEVICE_CONFIG_UPDATE) free(valuePtr);
 }
 
 // ============================================================================

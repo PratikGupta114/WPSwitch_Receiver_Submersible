@@ -281,6 +281,12 @@ typedef enum server_to_device_request_type
     // This request is targetted to the receiver device to obtain the schedules configuration
     REQUEST_TYPE_SCHEDULES = 0x4C,
 
+    // This request is targetted to the receiver device to obtain all configuration (water level, lockout, schedules) combined
+    REQUEST_TYPE_FULL_DEVICE_CONFIG = 0x4D,
+
+    // This request is targetted to the receiver device to obtain all device state (app info, device info, connection info, water level info, schedules) combined
+    REQUEST_TYPE_FULL_DEVICE_STATE = 0x4E,
+
     // -------------------------------------------------------------------------------------
     // Command types that target the transmitter device.
     // -------------------------------------------------------------------------------------
@@ -379,6 +385,9 @@ typedef enum server_to_device_command_type
 
     // This command is targetted for the receiver device to enable or disable scheduled runs globally
     COMMAND_TYPE_SET_SCHEDULES_ENABLED = 0xA9,
+
+    // This command is targetted for the receiver device to perform a full atomic device configuration update
+    COMMAND_TYPE_FULL_DEVICE_CONFIG_UPDATE = 0xAA,
 
     COMMAND_TYPE_INVALID,
 
@@ -535,6 +544,10 @@ static DeviceRequestType numberToDeviceRequestType(uint8_t number)
         return REQUEST_TYPE_LOCKOUT_CONFIGURATION;
     case (uint8_t)REQUEST_TYPE_SCHEDULES:
         return REQUEST_TYPE_SCHEDULES;
+    case (uint8_t)REQUEST_TYPE_FULL_DEVICE_CONFIG:
+        return REQUEST_TYPE_FULL_DEVICE_CONFIG;
+    case (uint8_t)REQUEST_TYPE_FULL_DEVICE_STATE:
+        return REQUEST_TYPE_FULL_DEVICE_STATE;
     case (uint8_t)REQUEST_TYPE_TRANSMITTER_APP_INFO:
         return REQUEST_TYPE_TRANSMITTER_APP_INFO;
     case (uint8_t)REQUEST_TYPE_TRANSMITTER_DEVICE_INFO:
@@ -593,6 +606,8 @@ static DeviceCommandType numberToDeviceCommandType(uint8_t number)
         return COMMAND_TYPE_UPDATE_SCHEDULES;
     case (uint8_t)COMMAND_TYPE_SET_SCHEDULES_ENABLED:
         return COMMAND_TYPE_SET_SCHEDULES_ENABLED;
+    case (uint8_t)COMMAND_TYPE_FULL_DEVICE_CONFIG_UPDATE:
+        return COMMAND_TYPE_FULL_DEVICE_CONFIG_UPDATE;
     default:
         return COMMAND_TYPE_INVALID;
     }
@@ -647,6 +662,8 @@ static const char *deviceCommandTypeToString(DeviceCommandType commandType)
         return "Update Schedules Command";
     case COMMAND_TYPE_SET_SCHEDULES_ENABLED:
         return "Set Schedules Enabled Command";
+    case COMMAND_TYPE_FULL_DEVICE_CONFIG_UPDATE:
+        return "Full Device Configuration Update Command";
     case COMMAND_TYPE_INVALID:
         return "Invalid Command";
     }
