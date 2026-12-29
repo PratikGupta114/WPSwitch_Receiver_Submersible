@@ -22,9 +22,11 @@
 // NVS key max length is 15 chars - using "lockout_en" (10 chars)
 const char* PumpController::NVS_KEY_LOCKOUT_FEATURE_ENABLED = "lockout_en";
 
-// Static member initialization for pump start race condition prevention
+// Static member initialization for pump start/stop race condition prevention
 volatile bool PumpController::_pumpStartInProgress = false;
 portMUX_TYPE PumpController::_pumpStartSpinlock = portMUX_INITIALIZER_UNLOCKED;
+volatile bool PumpController::_pumpStopInProgress = false;
+portMUX_TYPE PumpController::_pumpStopSpinlock = portMUX_INITIALIZER_UNLOCKED;
 
 // Constructor
 PumpController::PumpController(PeripheralManager &peripheralManager,
@@ -945,12 +947,40 @@ void PumpController::turnWaterPumpOn(uint64_t currentTimestamp, PumpStartReason 
 
 void PumpController::turnWaterPumpOff(uint64_t currentTimestamp, PumpStopReason reason)
 {
+    // Read pump state outside critical section to avoid calling methods while interrupts are disabled
+    bool pumpIsOn = (periphManager.getCurrentMotorState() == ON);
+
     ESP_LOGI(TAG, "=== TURN WATER PUMP OFF CALLED ===");
     ESP_LOGI(TAG, "  Stop Reason: %s", pumpStopReasonToString(reason));
-    ESP_LOGI(TAG, "  Current Pump State: %s", periphManager.getCurrentMotorState() == ON ? "ON" : "OFF");
+    ESP_LOGI(TAG, "  Current Pump State: %s", pumpIsOn ? "ON" : "OFF");
     ESP_LOGI(TAG, "  Recalibration Mode: %s", isRecalibrationModeActive ? "ACTIVE" : "INACTIVE");
-    
-    if (periphManager.getCurrentMotorState() == ON)
+
+    // Atomically check and set the "stop in progress" flag to prevent race condition
+    // (e.g., PumpController high-level stop vs ScheduleManager target-reached stop)
+    portENTER_CRITICAL(&_pumpStopSpinlock);
+    bool stopAlreadyInProgress = _pumpStopInProgress;
+    if (pumpIsOn && !stopAlreadyInProgress)
+    {
+        _pumpStopInProgress = true;
+    }
+    portEXIT_CRITICAL(&_pumpStopSpinlock);
+
+    if (!pumpIsOn)
+    {
+        ESP_LOGW(TAG, "=== WATER PUMP OFF SKIPPED ===");
+        ESP_LOGW(TAG, "  Pump is already OFF");
+        ESP_LOGW(TAG, "  No action taken");
+        return;
+    }
+
+    if (stopAlreadyInProgress)
+    {
+        ESP_LOGW(TAG, "=== WATER PUMP OFF SKIPPED ===");
+        ESP_LOGW(TAG, "  Pump stop already in progress by another task");
+        ESP_LOGW(TAG, "  No action taken (prevents double buzzer and duplicate events)");
+        return;
+    }
+
     {
         ESP_LOGI(TAG, "Pump is ON - Proceeding with shutdown sequence");
 
@@ -995,7 +1025,7 @@ void PumpController::turnWaterPumpOff(uint64_t currentTimestamp, PumpStopReason 
             }
         }
 
-        buzzControl.playMotorOFFTune();
+        // Deactivate pump via Switching Unit immediately before blocking buzzer tune
         esp_err_t offErr = switchingUnit.sendPumpOff();
         if (offErr == ESP_ERR_NOT_ALLOWED)
         {
@@ -1407,16 +1437,22 @@ void PumpController::turnWaterPumpOff(uint64_t currentTimestamp, PumpStopReason 
             }
         }
         
+        // Play OFF confirmation tune only if deactivation succeeded, after NVS save and event publish,
+        // while _pumpStopInProgress remains held so concurrent callers cannot overlap the tune.
+        if (offErr == ESP_OK)
+        {
+            buzzControl.playMotorOFFTune();
+        }
+
         ESP_LOGI(TAG, "=== WATER PUMP OFF COMPLETE ===");
         ESP_LOGI(TAG, "  Pump successfully stopped");
         ESP_LOGI(TAG, "  Final State: OFF");
     }
-    else
-    {
-        ESP_LOGW(TAG, "=== WATER PUMP OFF SKIPPED ===");
-        ESP_LOGW(TAG, "  Pump is already OFF");
-        ESP_LOGW(TAG, "  No action taken");
-    }
+
+    // Clear the "stop in progress" flag now that shutdown is complete
+    portENTER_CRITICAL(&_pumpStopSpinlock);
+    _pumpStopInProgress = false;
+    portEXIT_CRITICAL(&_pumpStopSpinlock);
 }
 
 void PumpController::handleWaterLevelChange(uint8_t newWaterLevel, uint8_t previousWaterLevel, uint64_t currentTimestamp)
