@@ -5,26 +5,60 @@
 #include "esp_app_format.h"
 #include "string.h"
 #include "esp_log.h"
+#include "utils/LogOpt.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_heap_caps.h"
 #include "cJSON.h"
-#include <regex>
+#include <ctype.h>
 #include "esp_task_wdt.h"
 #include "math.h"
+#include "nvs.h"
 #include <iostream>
 
 #define TAG "OTAManager.cc"
 
 using namespace std;
 
+static bool isValidSemver(const char *ver)
+{
+    if (ver == NULL || ver[0] == '\0')
+        return false;
+
+    const char *p = ver;
+    for (int part = 0; part < 3; ++part)
+    {
+        int digits = 0;
+        while (isdigit((unsigned char)*p))
+        {
+            ++digits;
+            ++p;
+            if (digits > 3)
+                return false;
+        }
+        if (digits == 0)
+            return false;
+        if (part < 2)
+        {
+            if (*p != '.')
+                return false;
+            ++p;
+        }
+    }
+    return (*p == '\0');
+}
+
 static char *get_sha256_string(const uint8_t *image_hash)
 {
+    if (image_hash == NULL)
+        return NULL;
     char *hash_print = (char *)malloc(HASH_LEN * 2 + 1);
+    if (hash_print == NULL)
+        return NULL;
     hash_print[HASH_LEN * 2] = '\0';
     for (int i = 0; i < HASH_LEN; ++i)
     {
-        sprintf(&hash_print[i * 2], "%02x", image_hash[i]);
+        snprintf(&hash_print[i * 2], 3, "%02x", image_hash[i]);
     }
     return hash_print;
     // ESP_LOGW(TAG, "%s", hash_print);
@@ -103,12 +137,13 @@ static void printAppDescription(esp_app_desc_t *appDescription)
              appDescription->time,
              appDescription->date,
              appDescription->idf_ver,
-             hashString);
+             hashString ? hashString : "alloc_failed");
     for (int i = 0; i < (sizeof(appDescription->reserv2) / sizeof(appDescription->reserv2[0])); ++i)
     {
         ESP_LOGW(TAG, "reserv2[%d] = 0x%08" PRIX32, i, (uint32_t)appDescription->reserv2[i]);
     }
-    free(hashString);
+    if (hashString != NULL)
+        free(hashString);
 }
 
 // COURTESY - https://www.youtube.com/watch?v=t_vM_8TLjFE
@@ -203,20 +238,45 @@ void otaTask(void *params)
             snprintf(versionCheckUrl, sizeof(versionCheckUrl), "%s?projectName=%s", VERSION_CHECK_API_URL, projectName);
         }
 
-        // Use device ID for authentication if available
-        HttpsClientResponse *response = NULL;
-        if (otaManager->deviceID != NULL && strlen(otaManager->deviceID) > 0)
+        // Prefer per-device secret otaToken in Authorization header (R-H9)
+        char otaTokenBuf[96] = {0};
+        bool hasOtaToken = false;
         {
-            ESP_LOGW(TAG, "Making authenticated OTA version check request");
-            ESP_LOGW(TAG, "Version check URL: %s", versionCheckUrl);
-            ESP_LOGW(TAG, "Device ID: %s", otaManager->deviceID);
-            response = httpsClient->makeGetRequestTo(versionCheckUrl, otaManager->deviceID);
+            nvs_handle_t provHandle;
+            if (nvs_open("prov", NVS_READONLY, &provHandle) == ESP_OK)
+            {
+                size_t tokLen = sizeof(otaTokenBuf);
+                if (nvs_get_str(provHandle, "ota_tok", otaTokenBuf, &tokLen) == ESP_OK && otaTokenBuf[0] != '\0')
+                {
+                    hasOtaToken = true;
+                }
+                nvs_close(provHandle);
+            }
+        }
+
+        // Use header auth when provisioned, otherwise fall back to legacy deviceID query (dev transition)
+        HttpsClientResponse *response = NULL;
+        char *localDeviceId = otaManager->copyDeviceID();
+        if (localDeviceId != NULL && localDeviceId[0] != '\0' && hasOtaToken)
+        {
+            ESP_LOGI(TAG, "Making header-authenticated OTA version check request");
+            response = httpsClient->makeGetRequestToWithAuth(versionCheckUrl, localDeviceId, otaTokenBuf);
+        }
+        else if (localDeviceId != NULL && localDeviceId[0] != '\0')
+        {
+            ESP_LOGW(TAG, "No ota_tok in NVS('prov'); using legacy deviceID query param (dev only)");
+            response = httpsClient->makeGetRequestTo(versionCheckUrl, localDeviceId);
         }
         else
         {
             ESP_LOGW(TAG, "No device ID set for OTA authentication, request may fail");
-            ESP_LOGW(TAG, "Version check URL: %s", versionCheckUrl);
             response = httpsClient->makeGetRequestTo(versionCheckUrl);
+        }
+        memset(otaTokenBuf, 0, sizeof(otaTokenBuf));
+        if (localDeviceId != NULL)
+        {
+            free(localDeviceId);
+            localDeviceId = NULL;
         }
 
         // Log stack high water mark after TLS operation (critical for diagnosing stack overflow)
@@ -238,9 +298,14 @@ void otaTask(void *params)
         char *latestVersionName = NULL;
         if (response != NULL)
         {
+#if CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
+            ESP_LOGI(TAG, "OTA Check Response: Status %d, Payload: %.*s", 
+                     response->statusCode, response->bufferSize, response->buffer);
+#else
             ESP_LOGW(TAG, "Version check response received - Size: %" PRIu32 " bytes, Status: %d", 
-                     response->bufferSize, response->statusCode);
+                     (uint32_t)response->bufferSize, response->statusCode);
             ESP_LOGW(TAG, "Response received : \n\n%.*s", response->bufferSize, response->buffer);
+#endif
 
             /**
              *  {
@@ -268,11 +333,22 @@ void otaTask(void *params)
                 continue;
             }
 
-            // copy the contents of the version name inside the json to another allocated string.
-            latestVersionNumber = cJSON_GetNumberValue(cJSON_GetObjectItem(root, "number"));
+            // Validate and copy version number and version name
+            cJSON *numItem = cJSON_GetObjectItem(root, "number");
+            if (!cJSON_IsNumber(numItem) || !isfinite(numItem->valuedouble) ||
+                numItem->valuedouble < 0.0 || numItem->valuedouble > 4294967295.0)
+            {
+                ESP_LOGE(TAG, "Version number missing or invalid in server response");
+                freeHttpsClientResponse(response);
+                response = NULL;
+                cJSON_Delete(root);
+                otaManager->abortOTA("Version number invalid in server response");
+                continue;
+            }
+            latestVersionNumber = static_cast<uint32_t>(numItem->valuedouble);
             cJSON *nameItem = cJSON_GetObjectItem(root, "name");
             const char *name = (nameItem && cJSON_IsString(nameItem)) ? nameItem->valuestring : NULL;
-            if (name == NULL)
+            if (name == NULL || name[0] == '\0')
             {
                 ESP_LOGE(TAG, "Version name missing or invalid in server response");
                 freeHttpsClientResponse(response);
@@ -281,8 +357,18 @@ void otaTask(void *params)
                 otaManager->abortOTA("Version name missing in server response");
                 continue;
             }
-            latestVersionName = (char *)malloc(strlen(name) + 1);
-            strcpy(latestVersionName, name);
+            size_t nameLen = strlen(name) + 1;
+            latestVersionName = (char *)malloc(nameLen);
+            if (latestVersionName == NULL)
+            {
+                ESP_LOGE(TAG, "Failed to allocate memory for version name");
+                freeHttpsClientResponse(response);
+                response = NULL;
+                cJSON_Delete(root);
+                otaManager->abortOTA("Memory allocation failed for version name");
+                continue;
+            }
+            memcpy(latestVersionName, name, nameLen);
 
             // Free the memory for the response buffer and the json object
             freeHttpsClientResponse(response);
@@ -313,8 +399,12 @@ void otaTask(void *params)
             otaManager->abortOTA("Failed to read current firmware version");
             continue;
         }
-        bool isVersionMatch = (currentVersionNumber == latestVersionNumber) || 
+        uint32_t parsedLatestVerNum = (latestVersionName != NULL && isValidSemver(latestVersionName))
+                                          ? otaManager->getVersionNumberFromString(latestVersionName)
+                                          : latestVersionNumber;
+        bool isVersionMatch = (currentVersionNumber == parsedLatestVerNum && currentVersionNumber > 0) ||
                               (currentVersionName != NULL && latestVersionName != NULL && strcmp(currentVersionName, latestVersionName) == 0);
+        bool isDowngrade = (currentVersionNumber > 0 && parsedLatestVerNum > 0 && parsedLatestVerNum < currentVersionNumber);
         if (isVersionMatch)
         {
             ESP_LOGI(TAG, "Firmware up to date ! Current version : (%s) matches target version : (%s)",
@@ -327,9 +417,21 @@ void otaTask(void *params)
             otaManager->abortOTA("Firmware matches target version");
             continue;
         }
+        else if (isDowngrade)
+        {
+            ESP_LOGW(TAG, "Rejecting OTA downgrade: current version (%s) > target version (%s)",
+                     currentVersionName ? currentVersionName : "UNKNOWN",
+                     latestVersionName ? latestVersionName : "UNKNOWN");
+            if (latestVersionName != NULL)
+                free(latestVersionName);
+            if (currentVersionName != NULL)
+                free(currentVersionName);
+            otaManager->abortOTA("Target firmware version is older than running version");
+            continue;
+        }
         else
         {
-            ESP_LOGW(TAG, "Version mismatch! Current version : (%s) != target version : (%s). Triggering OTA update.",
+            ESP_LOGW(TAG, "Newer firmware available! Current version : (%s) -> target version : (%s). Triggering OTA update.",
                      currentVersionName ? currentVersionName : "UNKNOWN",
                      latestVersionName ? latestVersionName : "UNKNOWN");
             // Store the new version name in the manager for event publishing
@@ -392,12 +494,27 @@ void otaTask(void *params)
         // Configure the http client for the ota update
         esp_http_client_config_t config = {};
         
-        // Build authenticated URL with deviceID and projectName for firmware download
+        // Build firmware download URL (prefer header auth via NVS ota_tok, R-H9)
         char *firmwareUrl = NULL;
+        char *dlDeviceId = otaManager->copyDeviceID();
+        char dlOtaToken[96] = {0};
+        bool dlHasOtaToken = false;
+        {
+            nvs_handle_t provHandle;
+            if (nvs_open("prov", NVS_READONLY, &provHandle) == ESP_OK)
+            {
+                size_t tokLen = sizeof(dlOtaToken);
+                if (nvs_get_str(provHandle, "ota_tok", dlOtaToken, &tokLen) == ESP_OK && dlOtaToken[0] != '\0')
+                {
+                    dlHasOtaToken = true;
+                }
+                nvs_close(provHandle);
+            }
+        }
         const esp_app_desc_t *runningAppDesc = esp_app_get_description();
         projectName = (runningAppDesc != NULL && runningAppDesc->project_name[0] != '\0') ? runningAppDesc->project_name : "wpswitch-submersible";
         size_t urlLen = strlen(FIRMWARE_OTA_UPDATE_URL);
-        size_t deviceIDLen = (otaManager->deviceID != NULL) ? strlen(otaManager->deviceID) : 0;
+        size_t deviceIDLen = (dlDeviceId != NULL) ? strlen(dlDeviceId) : 0;
         size_t projLen = strlen(projectName);
         size_t authUrlLen = urlLen + deviceIDLen + projLen + 64;
         
@@ -405,28 +522,28 @@ void otaTask(void *params)
         if (firmwareUrl != NULL)
         {
             char sep = (strchr(FIRMWARE_OTA_UPDATE_URL, '?') != NULL) ? '&' : '?';
-            if (otaManager->deviceID != NULL && strlen(otaManager->deviceID) > 0)
+            if (!dlHasOtaToken && dlDeviceId != NULL && dlDeviceId[0] != '\0')
             {
                 snprintf(firmwareUrl, authUrlLen, "%s%cprojectName=%s&deviceID=%s",
-                         FIRMWARE_OTA_UPDATE_URL, sep, projectName, otaManager->deviceID);
+                         FIRMWARE_OTA_UPDATE_URL, sep, projectName, dlDeviceId);
             }
             else
             {
                 snprintf(firmwareUrl, authUrlLen, "%s%cprojectName=%s",
                          FIRMWARE_OTA_UPDATE_URL, sep, projectName);
             }
-            ESP_LOGW(TAG, "OTA firmware download URL: %s", firmwareUrl);
+            ESP_LOGI(TAG, "OTA firmware download URL: %s", firmwareUrl);
             config.url = firmwareUrl;
         }
         else
         {
             ESP_LOGE(TAG, "Failed to allocate memory for authenticated firmware URL");
-            ESP_LOGW(TAG, "OTA firmware download URL (fallback): %s", FIRMWARE_OTA_UPDATE_URL);
             config.url = FIRMWARE_OTA_UPDATE_URL;
         }
         
 #if USE_DEVELOPMENT_SERVER != 1
         config.cert_pem = (char *)server_pem_start;
+        config.cert_len = (size_t)(server_pem_end - server_pem_start);
 #endif
         // Timeout and buffer configuration - increased for reliability
         config.timeout_ms = CONFIG_OTA_RECV_TIMEOUT;
@@ -454,6 +571,8 @@ void otaTask(void *params)
         if (client == NULL)
         {
             ESP_LOGE(TAG, "Failed to initialize http client for OTA. Aborting !!");
+            memset(dlOtaToken, 0, sizeof(dlOtaToken));
+            if (dlDeviceId != NULL) { free(dlDeviceId); dlDeviceId = NULL; }
             if (firmwareUrl != NULL)
             {
                 free(firmwareUrl);
@@ -462,6 +581,17 @@ void otaTask(void *params)
             otaManager->abortOTA("Failed to initialize HTTP client");
             continue;
         }
+
+        if (dlHasOtaToken && dlDeviceId != NULL && dlDeviceId[0] != '\0')
+        {
+            esp_http_client_set_header(client, "X-Device-ID", dlDeviceId);
+            char authHdr[112];
+            snprintf(authHdr, sizeof(authHdr), "Bearer %s", dlOtaToken);
+            esp_http_client_set_header(client, "Authorization", authHdr);
+            memset(authHdr, 0, sizeof(authHdr));
+        }
+        memset(dlOtaToken, 0, sizeof(dlOtaToken));
+        if (dlDeviceId != NULL) { free(dlDeviceId); dlDeviceId = NULL; }
         
         ESP_LOGW(TAG, "Opening HTTP connection to: %s", config.url);
         err = esp_http_client_open(client, 0);
@@ -533,13 +663,32 @@ void otaTask(void *params)
         updatePartition = esp_ota_get_next_update_partition(running);
         // esp_task_wdt_init(5, 0);
 
-        assert(updatePartition != NULL);
         if (updatePartition == NULL)
         {
             ESP_LOGE(TAG, "FATAL ERROR - the next partition for the update was not found. Aborting !!");
             esp_http_client_close(client);
             esp_http_client_cleanup(client);
+            if (firmwareUrl != NULL)
+            {
+                free(firmwareUrl);
+                firmwareUrl = NULL;
+            }
             otaManager->abortOTA("Update partition not found");
+            continue;
+        }
+        if ((size_t)contentLength > updatePartition->size)
+        {
+            ESP_LOGE(TAG, "Firmware size (%d bytes) exceeds OTA partition size (%lu bytes)",
+                     contentLength, (unsigned long)updatePartition->size);
+            esp_http_client_close(client);
+            esp_http_client_cleanup(client);
+            if (firmwareUrl != NULL)
+            {
+                free(firmwareUrl);
+                firmwareUrl = NULL;
+            }
+            otaManager->abortOTA("Firmware size exceeds update partition");
+            continue;
         }
         ESP_LOGI(TAG, "Update patition is not null ");
         ESP_LOGI(TAG, "Writing to partition subtype %d at offset 0x%lx",
@@ -551,6 +700,19 @@ void otaTask(void *params)
 
         // allocate memory for the ota data write buffer
         otaManager->otaWriteDataBuffer = (char *)malloc(OTA_WRITE_DATA_BUFFER_LENGTH + 1);
+        if (otaManager->otaWriteDataBuffer == NULL)
+        {
+            ESP_LOGE(TAG, "Failed to allocate OTA write buffer");
+            esp_http_client_close(client);
+            esp_http_client_cleanup(client);
+            if (firmwareUrl != NULL)
+            {
+                free(firmwareUrl);
+                firmwareUrl = NULL;
+            }
+            otaManager->abortOTA("Failed to allocate OTA write buffer");
+            continue;
+        }
 
         uint8_t lastReportedProgress = 0;
 
@@ -608,14 +770,19 @@ void otaTask(void *params)
                 {
                     // The headers were not checked, this is likely to be the first
                     // data chunk received
-                    esp_app_desc_t newAppDescription;
+                    // Reuse a single esp_app_desc_t buffer (~512B stack saved vs 3 structs)
+                    esp_app_desc_t appDescBuf;
                     esp_image_header_t newImageHeader;
                     esp_image_segment_header_t newImageSegmentHeader;
 
                     size_t totalHeaderSize = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t);
-                    if (dataRead > totalHeaderSize)
+                    if ((size_t)dataRead >= totalHeaderSize)
                     {
-                        // This is rechecking the version of the firmware image
+                        char newVersion[sizeof(appDescBuf.version)] = {0};
+                        char newProjectName[sizeof(appDescBuf.project_name)] = {0};
+                        char runningVersion[sizeof(appDescBuf.version)] = {0};
+                        char runningProjectName[sizeof(appDescBuf.project_name)] = {0};
+
                         // Extract the image header, image segment header and the app description from the image
                         memcpy(
                             &newImageHeader,
@@ -628,31 +795,55 @@ void otaTask(void *params)
                             sizeof(esp_image_segment_header_t));
 
                         memcpy(
-                            &newAppDescription,
+                            &appDescBuf,
                             &(otaManager->otaWriteDataBuffer[sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t)]),
                             sizeof(esp_app_desc_t));
 
+                        if (newImageHeader.magic != ESP_IMAGE_HEADER_MAGIC ||
+                            appDescBuf.magic_word != ESP_APP_DESC_MAGIC_WORD)
+                        {
+                            ESP_LOGE(TAG, "Invalid OTA image magic (img=0x%02x, desc=0x%08" PRIX32 ")",
+                                     newImageHeader.magic, (uint32_t)appDescBuf.magic_word);
+                            esp_http_client_close(client);
+                            esp_http_client_cleanup(client);
+                            client = NULL;
+                            otaManager->abortOTA("Invalid firmware image header");
+                            break;
+                        }
+
                         printImageHeader(&newImageHeader);
                         printImageSegmentHeader(&newImageSegmentHeader);
-                        printAppDescription(&newAppDescription);
+                        printAppDescription(&appDescBuf);
+                        memcpy(newVersion, appDescBuf.version, sizeof(newVersion) - 1);
+                        memcpy(newProjectName, appDescBuf.project_name, sizeof(newProjectName) - 1);
 
-                        esp_app_desc_t runningAppInfo;
-                        if (esp_ota_get_partition_description(running, &runningAppInfo) == ESP_OK)
-                            ESP_LOGI(TAG, "Running firmware version : %s", runningAppInfo.version);
-
-                        // Extract the running partition's info
-                        const esp_partition_t *lastInvalidApp = esp_ota_get_last_invalid_partition();
-                        esp_app_desc_t invalidAppInfo;
-                        if (esp_ota_get_partition_description(lastInvalidApp, &invalidAppInfo) == ESP_OK)
-                            ESP_LOGI(TAG, "Last invalid firmware version: %s", invalidAppInfo.version);
-
-                        if (lastInvalidApp != NULL)
+                        if (esp_ota_get_partition_description(running, &appDescBuf) == ESP_OK)
                         {
-                            // Check if the new firmware is same as that of last invalid app version
-                            if (memcmp(invalidAppInfo.version, newAppDescription.version, sizeof(newAppDescription.version)) == 0)
+                            memcpy(runningVersion, appDescBuf.version, sizeof(runningVersion) - 1);
+                            memcpy(runningProjectName, appDescBuf.project_name, sizeof(runningProjectName) - 1);
+                            ESP_LOGI(TAG, "Running firmware version : %s (project: %s)", runningVersion, runningProjectName);
+                        }
+
+                        // Reject firmware built for a different product/project
+                        if (runningProjectName[0] != '\0' && strcmp(newProjectName, runningProjectName) != 0)
+                        {
+                            ESP_LOGE(TAG, "OTA project_name mismatch: image='%s', running='%s'", newProjectName, runningProjectName);
+                            esp_http_client_close(client);
+                            esp_http_client_cleanup(client);
+                            client = NULL;
+                            otaManager->abortOTA("Firmware project name mismatch");
+                            break;
+                        }
+
+                        // Extract the last invalid partition's info
+                        const esp_partition_t *lastInvalidApp = esp_ota_get_last_invalid_partition();
+                        if (lastInvalidApp != NULL && esp_ota_get_partition_description(lastInvalidApp, &appDescBuf) == ESP_OK)
+                        {
+                            ESP_LOGI(TAG, "Last invalid firmware version: %s", appDescBuf.version);
+                            if (strncmp(appDescBuf.version, newVersion, sizeof(newVersion)) == 0)
                             {
                                 ESP_LOGW(TAG, "New version is the same as invalid version.");
-                                ESP_LOGW(TAG, "Previously, there was an attempt to launch the firmware with %s version, but it failed.", invalidAppInfo.version);
+                                ESP_LOGW(TAG, "Previously, there was an attempt to launch the firmware with %s version, but it failed.", appDescBuf.version);
                                 ESP_LOGW(TAG, "The firmware has been rolled back to the previous version.");
                                 esp_http_client_close(client);
                                 esp_http_client_cleanup(client);
@@ -662,15 +853,29 @@ void otaTask(void *params)
                             }
                         }
 
-                        // Check if the latest version is not same as the current one
-                        if (memcmp(newAppDescription.version, runningAppInfo.version, sizeof(runningAppInfo.version)) == 0)
+                        // Reject same version or strict semver downgrade
+                        if (strncmp(newVersion, runningVersion, sizeof(newVersion)) == 0)
                         {
-                            ESP_LOGW(TAG, "Current running version is the same as a new. We will not continue the update.");
+                            ESP_LOGW(TAG, "Current running version is the same as new. We will not continue the update.");
                             esp_http_client_close(client);
                             esp_http_client_cleanup(client);
                             client = NULL;
                             otaManager->abortOTA("Downloaded version same as current version");
                             break;
+                        }
+                        if (isValidSemver(newVersion) && isValidSemver(runningVersion))
+                        {
+                            uint32_t newVerNum = otaManager->getVersionNumberFromString(newVersion);
+                            uint32_t runVerNum = otaManager->getVersionNumberFromString(runningVersion);
+                            if (newVerNum <= runVerNum)
+                            {
+                                ESP_LOGW(TAG, "Rejecting OTA image downgrade: image=%s <= running=%s", newVersion, runningVersion);
+                                esp_http_client_close(client);
+                                esp_http_client_cleanup(client);
+                                client = NULL;
+                                otaManager->abortOTA("Downloaded version is not newer than running version");
+                                break;
+                            }
                         }
 
                         imageHeaderChecked = true;
@@ -718,6 +923,26 @@ void otaTask(void *params)
                     }
                 }
 
+                if ((size_t)firmwareFileLength + (size_t)dataRead > updatePartition->size)
+                {
+                    ESP_LOGE(TAG, "OTA download exceeds partition size (%zu > %lu)",
+                             (size_t)firmwareFileLength + (size_t)dataRead,
+                             (unsigned long)updatePartition->size);
+                    if (client != NULL)
+                    {
+                        esp_http_client_close(client);
+                        esp_http_client_cleanup(client);
+                        client = NULL;
+                    }
+                    if (updateHandle != 0)
+                    {
+                        esp_ota_abort(updateHandle);
+                        updateHandle = 0;
+                    }
+                    otaManager->abortOTA("OTA download exceeds partition size");
+                    break;
+                }
+
                 err = esp_ota_write(updateHandle, (const void *)otaManager->otaWriteDataBuffer, dataRead);
                 if (err != ESP_OK)
                 {
@@ -728,7 +953,11 @@ void otaTask(void *params)
                         esp_http_client_cleanup(client);
                         client = NULL;
                     }
-                    esp_ota_abort(updateHandle);
+                    if (updateHandle != 0)
+                    {
+                        esp_ota_abort(updateHandle);
+                        updateHandle = 0;
+                    }
                     otaManager->abortOTA("Failed to write OTA data to flash");
                     break;  // Exit the while loop immediately
                 }
@@ -769,12 +998,30 @@ void otaTask(void *params)
             esp_http_client_close(client);
             esp_http_client_cleanup(client);
             client = NULL;
-            esp_ota_abort(updateHandle);
+            if (updateHandle != 0)
+            {
+                esp_ota_abort(updateHandle);
+                updateHandle = 0;
+            }
             otaManager->abortOTA("Incomplete firmware file received");
             continue;
         }
 
+        if (updateHandle == 0)
+        {
+            ESP_LOGE(TAG, "OTA update handle is invalid");
+            if (client != NULL)
+            {
+                esp_http_client_close(client);
+                esp_http_client_cleanup(client);
+                client = NULL;
+            }
+            otaManager->abortOTA("Invalid OTA update handle");
+            continue;
+        }
+
         err = esp_ota_end(updateHandle);
+        updateHandle = 0;
         if (err != ESP_OK)
         {
             if (err == ESP_ERR_OTA_VALIDATE_FAILED)
@@ -963,9 +1210,9 @@ void OTAManager::stopPeriodicUpdatesCheck()
         ESP_LOGW(TAG, "Timer for ota update check was not running.");
     }
 }
-uint32_t OTAManager::getVersionNumberFromString(char *versionStringPtr)
+uint32_t OTAManager::getVersionNumberFromString(const char *versionStringPtr)
 {
-    if (versionStringPtr == NULL)
+    if (versionStringPtr == NULL || !isValidSemver(versionStringPtr))
         return 0;
 
     unsigned int major = 0, minor = 0, patch = 0;
@@ -989,6 +1236,11 @@ bool OTAManager::getCurrentFirmwareVersion(char *&versionStringHolder)
     }
     size_t len = strlen(runningPartitionDescription.version) + 1;
     versionStringHolder = (char *)malloc(sizeof(char) * len);
+    if (versionStringHolder == NULL)
+    {
+        ESP_LOGE(TAG, "Failed to allocate memory for firmware version string");
+        return false;
+    }
     memcpy(versionStringHolder, runningPartitionDescription.version, len);
     return true;
 }
@@ -1007,6 +1259,8 @@ bool OTAManager::getCurrentAppDescription(cJSON *&jsonHolder)
 
     // Prepare the json string
     jsonHolder = cJSON_CreateObject();
+    if (jsonHolder == NULL)
+        return false;
     char *appElfString = get_sha256_string(runningPartitionDescription.app_elf_sha256);
 
     cJSON_AddStringToObject(jsonHolder, "appVersion", runningPartitionDescription.version);
@@ -1014,8 +1268,11 @@ bool OTAManager::getCurrentAppDescription(cJSON *&jsonHolder)
     cJSON_AddStringToObject(jsonHolder, "date", runningPartitionDescription.date);
     cJSON_AddStringToObject(jsonHolder, "time", runningPartitionDescription.time);
     cJSON_AddStringToObject(jsonHolder, "projectName", runningPartitionDescription.project_name);
-    cJSON_AddStringToObject(jsonHolder, "appElf", appElfString);
-    free(appElfString);
+    if (appElfString != NULL)
+    {
+        cJSON_AddStringToObject(jsonHolder, "appElf", appElfString);
+        free(appElfString);
+    }
 
     return true;
 }
@@ -1027,13 +1284,9 @@ uint32_t OTAManager::getCurrentFirmwareVersionNumber()
     if (versionString == NULL)
         return 0;
 
-    uint32_t versionNumber = 0;
+    uint32_t versionNumber = isValidSemver(versionString) ? getVersionNumberFromString(versionString) : 0;
 
-    bool match = regex_match(versionString, regex(VERSION_NAME_REGEX));
-    versionNumber = (match == 1) ? getVersionNumberFromString(versionString) : 0;
-
-    if (versionString != NULL)
-        free(versionString);
+    free(versionString);
 
     return versionNumber;
 }
@@ -1065,6 +1318,11 @@ OTAManager::OTAManager(HttpsClient *httpsClient, uint64_t updateCheckIntervalMil
     {
         ESP_LOGE(TAG, "Failed to create OTA event group");
     }
+    this->deviceIdMutex = xSemaphoreCreateMutex();
+    if (this->deviceIdMutex == NULL)
+    {
+        ESP_LOGE(TAG, "Failed to create OTA deviceId mutex");
+    }
 
     xTaskCreatePinnedToCore(
         otaTask,
@@ -1085,6 +1343,11 @@ OTAManager::~OTAManager()
     if (this->otaTaskHandle != NULL)
     {
         vTaskDelete(this->otaTaskHandle);
+    }
+    if (this->deviceIdMutex != NULL)
+    {
+        vSemaphoreDelete(this->deviceIdMutex);
+        this->deviceIdMutex = NULL;
     }
     if (this->otaEventGroup != NULL)
     {
@@ -1107,8 +1370,26 @@ OTAManager::~OTAManager()
     }
 }
 
+char *OTAManager::copyDeviceID()
+{
+    char *copy = NULL;
+    if (this->deviceIdMutex != NULL) xSemaphoreTake(this->deviceIdMutex, portMAX_DELAY);
+    if (this->deviceID != NULL && this->deviceID[0] != '\0')
+    {
+        size_t len = strlen(this->deviceID) + 1;
+        copy = (char *)malloc(len);
+        if (copy != NULL)
+        {
+            memcpy(copy, this->deviceID, len);
+        }
+    }
+    if (this->deviceIdMutex != NULL) xSemaphoreGive(this->deviceIdMutex);
+    return copy;
+}
+
 void OTAManager::setDeviceID(const char *deviceID)
 {
+    if (this->deviceIdMutex != NULL) xSemaphoreTake(this->deviceIdMutex, portMAX_DELAY);
     // Free existing deviceID if any
     if (this->deviceID != NULL)
     {
@@ -1130,4 +1411,5 @@ void OTAManager::setDeviceID(const char *deviceID)
             ESP_LOGE(TAG, "Failed to allocate memory for device ID");
         }
     }
+    if (this->deviceIdMutex != NULL) xSemaphoreGive(this->deviceIdMutex);
 }

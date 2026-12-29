@@ -2,6 +2,7 @@
 #include "MqttCommandProcessor.h"
 #include "esp_random.h"
 #include "esp_log.h"
+#include "utils/LogOpt.h"
 #include "esp_timer.h"
 #include "string.h"
 #include "cJSON.h"
@@ -159,12 +160,15 @@ void mqtt5_event_handler(void *handler_args, esp_event_base_t base, int32_t even
     case MQTT_EVENT_DISCONNECTED:
     {
         ESP_LOGW(TAG, "MQTT Broker disconnected. Client will reconnect automatically.");
-        ESP_LOGW(TAG, "Disconnect reason: %s", esp_err_to_name(event->error_handle->esp_tls_last_esp_err));
-        ESP_LOGW(TAG, "Disconnect details: error_type=%d, connect_return_code=%d, esp_tls_stack_err=%d, esp_transport_sock_errno=%d",
-                 event->error_handle->error_type,
-                 event->error_handle->connect_return_code,
-                 event->error_handle->esp_tls_stack_err,
-                 event->error_handle->esp_transport_sock_errno);
+        if (event->error_handle != NULL)
+        {
+            ESP_LOGW(TAG, "Disconnect reason: %s", esp_err_to_name(event->error_handle->esp_tls_last_esp_err));
+            ESP_LOGW(TAG, "Disconnect details: error_type=%d, connect_return_code=%d, esp_tls_stack_err=%d, esp_transport_sock_errno=%d",
+                     event->error_handle->error_type,
+                     event->error_handle->connect_return_code,
+                     event->error_handle->esp_tls_stack_err,
+                     event->error_handle->esp_transport_sock_errno);
+        }
 
         mqttManager->connectedToBroker = false;
         xEventGroupSetBits(mqttManager->mqttEventGroupHandle, MQTT_BROKER_DISCONNECTED_BIT);
@@ -200,6 +204,12 @@ void mqtt5_event_handler(void *handler_args, esp_event_base_t base, int32_t even
          * NO callbacks, NO mutex acquisition, NO publish calls
          * (Requirements 3.1, 3.4, 3.5, 3.6)
          */
+        if (event->topic == NULL || event->topic_len <= 0 || event->data == NULL || event->data_len < 0)
+        {
+            ESP_LOGW(TAG, "MQTT Event: DATA_RECEIVED with invalid topic/data pointer or length");
+            return;
+        }
+
         ESP_LOGI(TAG, "MQTT Event: DATA_RECEIVED - Topic=%.*s, DataLen=%d", 
                  event->topic_len, event->topic, event->data_len);
 
@@ -208,8 +218,8 @@ void mqtt5_event_handler(void *handler_args, esp_event_base_t base, int32_t even
         memset(localTopicBuffer, '\0', MAX_MQTT_TOPIC_LENGTH);
         
         // Safely copy topic data, ensuring we don't overflow the buffer
-        size_t copyLen = (event->topic_len < MAX_MQTT_TOPIC_LENGTH - 1) 
-                         ? event->topic_len 
+        size_t copyLen = ((size_t)event->topic_len < MAX_MQTT_TOPIC_LENGTH - 1) 
+                         ? (size_t)event->topic_len 
                          : MAX_MQTT_TOPIC_LENGTH - 1;
         memcpy(localTopicBuffer, event->topic, copyLen);
 
@@ -229,22 +239,29 @@ void mqtt5_event_handler(void *handler_args, esp_event_base_t base, int32_t even
             return;
         }
 
+        // Verify topic deviceID matches this device's own ID
+        if (mqttManager->ownDeviceID[0] != '\0' && strcmp(deviceID, mqttManager->ownDeviceID) != 0)
+        {
+            ESP_LOGW(TAG, "Ignoring MQTT message for mismatched deviceID");
+            return;
+        }
+
         // Validate message source (must be SERVER or CONTROL)
         if (messageSource != MESSAGE_SOURCE_SERVER && messageSource != MESSAGE_SOURCE_CONTROL)
         {
-            ESP_LOGE(TAG, "Received message from invalid source: %s", messageSourceString);
+            ESP_LOGE(TAG, "Received message from invalid source: %s", messageSourceString ? messageSourceString : "(null)");
             return;
         }
 
         // Validate topic category (must be REQUEST or COMMAND)
         if (topicCategory != TOPIC_CATEGORY_REQUEST && topicCategory != TOPIC_CATEGORY_COMMAND)
         {
-            ESP_LOGE(TAG, "Received invalid topic category: %s", categoryString);
+            ESP_LOGE(TAG, "Received invalid topic category: %s", categoryString ? categoryString : "(null)");
             return;
         }
 
-        // Step 4: Validate response topic exists (required for requests/commands)
-        if (event->property->response_topic == NULL || event->property->response_topic_len == 0)
+        // Step 4: Validate response topic exists and is valid (required for requests/commands)
+        if (event->property == NULL || event->property->response_topic == NULL || event->property->response_topic_len <= 0)
         {
             ESP_LOGE(TAG, "Missing response topic for %s", categoryString);
             return;
@@ -270,13 +287,19 @@ void mqtt5_event_handler(void *handler_args, esp_event_base_t base, int32_t even
         cmd.payload[payloadCopyLen] = '\0';
         cmd.payloadLen = (uint16_t)payloadCopyLen;
         
-        // Copy response topic
+        // Copy response topic and reject confused-deputy targets for another device
         size_t respTopicCopyLen = ((size_t)event->property->response_topic_len < MQTT_CMD_MAX_RESPONSE_TOPIC - 1) 
                                   ? (size_t)event->property->response_topic_len 
                                   : MQTT_CMD_MAX_RESPONSE_TOPIC - 1;
         memcpy(cmd.responseTopic, event->property->response_topic, respTopicCopyLen);
         cmd.responseTopic[respTopicCopyLen] = '\0';
         cmd.responseTopicLen = (uint16_t)respTopicCopyLen;
+
+        if (mqttManager->ownDeviceID[0] != '\0' && strstr(cmd.responseTopic, mqttManager->ownDeviceID) == NULL)
+        {
+            ESP_LOGW(TAG, "Ignoring MQTT message with responseTopic not scoped to own deviceID");
+            return;
+        }
         
         // Set metadata
         cmd.category = topicCategory;
@@ -305,6 +328,10 @@ void mqtt5_event_handler(void *handler_args, esp_event_base_t base, int32_t even
     case MQTT_EVENT_ERROR:
     {
         ESP_LOGE(TAG, "MQTT_EVENT_ERROR");
+        if (event->error_handle == NULL)
+        {
+            break;
+        }
         if (event->error_handle->error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT)
         {
             ESP_LOGE(TAG, "Last error code reported from esp-tls: 0x%x", event->error_handle->esp_tls_last_esp_err);
@@ -337,6 +364,7 @@ MQTT5Manager::MQTT5Manager()
 {
     this->connectedToBroker = false;
     this->mqttEventGroupHandle = xEventGroupCreate();
+    this->publishMutex = xSemaphoreCreateMutex();
     this->mqtt5ClientHandle = NULL;
     this->onDataReceivedListener = NULL;
     this->onDeviceCommandReceivedListener = NULL;
@@ -359,7 +387,7 @@ bool MQTT5Manager::connect(const char *deviceID, const char *url, const char *us
     }
 
     // Check if the deviceID is not null
-    if (url == NULL || strlen(deviceID) == 0)
+    if (deviceID == NULL || strlen(deviceID) == 0 || strlen(deviceID) >= sizeof(this->ownDeviceID))
     {
         ESP_LOGE(TAG, "Invalid Device ID !");
         return false;
@@ -372,11 +400,13 @@ bool MQTT5Manager::connect(const char *deviceID, const char *url, const char *us
         return false;
     }
 
-    char lastWillMessage[50];
-    sprintf(lastWillMessage, "Device %s disconnected", deviceID);
+    strlcpy(this->ownDeviceID, deviceID, sizeof(this->ownDeviceID));
 
     esp_mqtt_client_config_t mqtt5Configuration = {}; // Zero-initialize all fields
     mqtt5Configuration.broker.address.uri = url;
+#if defined(CONFIG_WPSWITCH_PRODUCTION_BUILD) && (USE_DEVELOPMENT_SERVER == 1)
+#error "USE_DEVELOPMENT_SERVER must be 0 in production builds (TLS verification cannot be disabled)."
+#endif
 #if USE_DEVELOPMENT_SERVER == 0
     mqtt5Configuration.broker.verification.certificate = (const char *)broker_pem_start;
     mqtt5Configuration.broker.verification.certificate_len = (size_t)(broker_pem_end - broker_pem_start);
@@ -487,6 +517,11 @@ bool MQTT5Manager::disconnect()
         vEventGroupDelete(this->mqttEventGroupHandle);
         this->mqttEventGroupHandle = NULL;
     }
+    if (this->publishMutex != NULL)
+    {
+        vSemaphoreDelete(this->publishMutex);
+        this->publishMutex = NULL;
+    }
 
     this->mqtt5ClientHandle = NULL;
     this->connectedToBroker = false;
@@ -573,9 +608,18 @@ bool MQTT5Manager::publish(MQTT5Message *mqttMessage)
         .content_type = mqttMessage->contentType,
         .user_property = NULL};
 
+    if (this->publishMutex != NULL && xSemaphoreTake(this->publishMutex, pdMS_TO_TICKS(2000)) != pdTRUE)
+    {
+        ESP_LOGE(TAG, "Timed out acquiring MQTT publish mutex");
+        freeMqttMessage(mqttMessage);
+        if (correlationData != NULL) free(correlationData);
+        return false;
+    }
+
     esp_err_t ret = esp_mqtt5_client_set_publish_property(this->mqtt5ClientHandle, &publishProperty);
     if (ret != ESP_OK)
     {
+        if (this->publishMutex != NULL) xSemaphoreGive(this->publishMutex);
         ESP_LOGE(TAG, "Failed to publish message to mqtt topic %s", esp_err_to_name(ret));
         freeMqttMessage(mqttMessage);
         if (correlationData != NULL) {
@@ -609,6 +653,8 @@ bool MQTT5Manager::publish(MQTT5Message *mqttMessage)
         mqttMessage->retain == true ? 1 : 0);
 #endif
 
+    if (this->publishMutex != NULL) xSemaphoreGive(this->publishMutex);
+
     // Store topic and message for logging before freeing
     char topicCopy[MAX_MQTT_TOPIC_LENGTH];
     strncpy(topicCopy, mqttMessage->topic, MAX_MQTT_TOPIC_LENGTH - 1);
@@ -627,7 +673,9 @@ bool MQTT5Manager::publish(MQTT5Message *mqttMessage)
         msgPreview[msgLen] = '\0';
     }
     
+#if !CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
     int qosLevel = mqttMessage->qos;
+#endif
     
     freeMqttMessage(mqttMessage);
     if (correlationData != NULL)
@@ -642,7 +690,9 @@ bool MQTT5Manager::publish(MQTT5Message *mqttMessage)
     // During heavy packet loss, verbose logging can block for >5 seconds
     // Removed data payload from log to reduce UART traffic
     // Using WARNING level to make MQTT publishes stand out in logs
+#if !CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
     ESP_LOGW(TAG, "MQTT pub: %s, ID: %d, QoS: %d", topicCopy, messageID, qosLevel);
+#endif
 
     return true;
 }
@@ -678,6 +728,11 @@ bool MQTT5Manager::subscribe(char *topic, QualityOfService qos)
     // - Provides the highest level of delivery assurance with 4-way handshake
     // - Essential for operations that must not be repeated (e.g., pump start/stop commands)
     // - Prevents potential system damage from duplicate command execution
+    if (this->mqtt5ClientHandle == NULL || topic == NULL)
+    {
+        ESP_LOGE(TAG, "Cannot subscribe: MQTT client not initialized or topic NULL");
+        return false;
+    }
     int messageID = esp_mqtt_client_subscribe(this->mqtt5ClientHandle, topic, qos);
 
     // Step 3. based on the message id returned by the above call, return true / false.
@@ -1049,6 +1104,11 @@ MQTT5Manager::~MQTT5Manager()
     {
         vEventGroupDelete(this->mqttEventGroupHandle);
         this->mqttEventGroupHandle = NULL;
+    }
+    if (this->publishMutex != NULL)
+    {
+        vSemaphoreDelete(this->publishMutex);
+        this->publishMutex = NULL;
     }
     // Note: Rate limiting is now handled by MqttCommandProcessor
 }

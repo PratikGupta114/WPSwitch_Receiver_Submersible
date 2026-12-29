@@ -2,11 +2,13 @@
 #define SCHEDULEMANAGER_H_
 
 #include <cJSON.h>
+#include <atomic>
 #include <functional>
 #include <ctime>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/timers.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_err.h"
 #include "../data/dataTypes.h"
@@ -22,6 +24,9 @@
 #ifndef CONFIG_SCHEDULE_CHECK_INTERVAL_SEC
 #define CONFIG_SCHEDULE_CHECK_INTERVAL_SEC 30
 #endif
+
+// Scheduler task stack size (3072B: peak used=1584B, HWM margin ~1488B free)
+#define SCHED_TASK_STACK_SIZE 3072
 
 // Schedule Entry Flag Bit Definitions
 #define SCHED_FLAG_ENABLED       (1 << 0)
@@ -59,6 +64,26 @@ public:
     void updateSchedules(const cJSON *schedulesJson);
 
     /**
+     * @brief Add a single schedule entry (HTTP POST).
+     */
+    bool addSchedule(uint8_t id, const cJSON *scheduleJson);
+
+    /**
+     * @brief Edit an existing schedule entry (HTTP PUT).
+     */
+    bool editSchedule(uint8_t id, const cJSON *scheduleJson);
+
+    /**
+     * @brief Delete a schedule entry by id (HTTP DELETE).
+     */
+    bool deleteSchedule(uint8_t id);
+
+    /**
+     * @brief Get current active schedule count.
+     */
+    uint8_t getActiveScheduleCount() const;
+
+    /**
      * @brief Construct JSON representation of all schedules (for MQTT request 0x4C / 76).
      * @return cJSON* Root JSON array object (caller must free with cJSON_Delete).
      */
@@ -94,6 +119,7 @@ private:
 
     bool shouldTrigger(const ScheduleEntry &entry, const struct tm &now, uint16_t currentDay);
     void executeSchedule(uint8_t scheduleIndex);
+    void parseScheduleEntryJson(const cJSON *item, ScheduleEntry &entry);
 
     uint64_t getCurrentTimestampMillis() const;
 
@@ -107,10 +133,12 @@ private:
 
     TaskHandle_t taskHandle;
     TimerHandle_t durationTimer;
+    mutable SemaphoreHandle_t scheduleMutex;
 
-    int activeScheduleIndex;
+    std::atomic<int> activeScheduleIndex;
+    std::atomic<bool> durationElapsedPending;
     uint8_t targetWaterLevel;
-    bool isMonitoringActive;
+    std::atomic<bool> isMonitoringActive;
     bool timeWasInvalid;
 };
 

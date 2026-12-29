@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <cmath>
+#include <atomic>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -29,6 +30,7 @@
 #include "peripherals/I2CManager.h"
 #include "utils/HeapMonitor.h"
 #include "utils/SystemTaskManager.h"
+#include "utils/LogOpt.h"
 #include "filters/WaterLevelMedianFilter.h"
 #include "filters/WaterLevelKalmanFilter.h"
 #include "switching_unit/SwitchingUnitManager.h"
@@ -53,7 +55,6 @@
 #include "esp_err.h"
 #include "esp_timer.h"
 #include <sys/time.h>
-// #include "bluetooth/BluetoothManager.h"
 #include "cJSON.h"
 
 #include "esp_sntp.h"
@@ -123,7 +124,7 @@ MQTT5Manager mqttManager;
 BuzzerControl buzzerControl;
 
 // static uint8_t timerCallbackTriggerCount = 0; // MOVED to PumpController
-static bool motorToggleRoutineRunning = false;
+static std::atomic<bool> motorToggleRoutineRunning{false};
 // bool manualPumpRestartRequired = false; // MOVED to PumpController
 static bool isInConfigMode = false;
 
@@ -134,7 +135,8 @@ I2CManager i2cManager;
 static bool initialTimeSyncFromRTC = false;
 
 LedIndication ledIndication;
-NVSManager nvs;
+static uint8_t s_consecutiveAuthFails = 0;
+static std::string s_lastAuthFailSsid;
 SystemTaskManager systemTaskManager(10);
 
 // Placeholder initial values, these should be read from NVS in app_main
@@ -231,6 +233,35 @@ static void heapMonitorTimerCallback(TimerHandle_t xTimer)
 #if WATERMARK_LOGGING_ENABLED
     HeapMonitor::logTaskStackWatermarks();
 #endif
+}
+
+static DisplayBrightnessPeriod lastAutoBrightnessPeriod = DisplayBrightnessPeriod::UNKNOWN;
+static uint32_t lastAutoBrightnessCheckMs = 0;
+
+static void evaluateAutoDisplayBrightness(PeripheralManager &pm, bool forceApply)
+{
+    time_t now = 0;
+    time(&now);
+    struct tm timeinfo = {};
+    localtime_r(&now, &timeinfo);
+
+    const bool timeValid = (timeinfo.tm_year + 1900) >= DISPLAY_MIN_VALID_YEAR;
+    const DisplayBrightnessPeriod period =
+        classifyDisplayBrightnessPeriod(timeValid, timeinfo.tm_hour);
+
+    if (forceApply || (period != DisplayBrightnessPeriod::UNKNOWN && period != lastAutoBrightnessPeriod))
+    {
+        const uint8_t targetBrightness = scheduledBrightnessForPeriod(period);
+        pm.setDisplayBrightness(targetBrightness);
+        lastAutoBrightnessPeriod = period;
+        ESP_LOGI(TAG, "Auto display brightness: period=%s (timeValid=%s, %04d-%02d-%02d %02d:%02d:%02d IST) -> %u%%",
+                 period == DisplayBrightnessPeriod::DAY ? "DAY" :
+                 (period == DisplayBrightnessPeriod::NIGHT ? "NIGHT" : "FALLBACK"),
+                 timeValid ? "yes" : "no",
+                 timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
+                 timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec,
+                 targetBrightness);
+    }
 }
 
 void delayed_restart_task(void *pvParameters)
@@ -596,9 +627,13 @@ static bool shouldPublishWaterLevelData(
             }
         }
         
+#if CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
+        ESP_LOGI(TAG, "Water Level Publish: %d%% -> %d%%", lastPublishedWaterLevel, pendingWaterLevel);
+#else
         // Not in oscillation or spike, allow publish
         ESP_LOGI(TAG, "Publish: Water level %s from %d%% to %d%% (delta: %+d%%, confirmed by stable reading)",
                  delta > 0 ? "rose" : "fell", lastPublishedWaterLevel, pendingWaterLevel, delta);
+#endif
         // Add to publish history
         if (publishHistoryCount < 3) {
             publishHistory[publishHistoryCount++] = pendingWaterLevel;
@@ -987,6 +1022,13 @@ void app_main(void)
     switchingUnitManager.init();
 
     ESP_LOGI(TAG, "Initializing Peripherals");
+    uint8_t savedDisplayBrightness = nvsManager.readUint8(
+        NVS_KEY_DISPLAY_BRIGHTNESS, DISPLAY_DEFAULT_BRIGHTNESS_PERCENT);
+    if (savedDisplayBrightness > 100)
+    {
+        savedDisplayBrightness = DISPLAY_DEFAULT_BRIGHTNESS_PERCENT;
+    }
+    peripheralManager.setDisplayBrightness(savedDisplayBrightness);
     peripheralManager.initPeripherals(&switchingUnitManager);
     peripheralManager.displayTwoDigitNumber(88);
 
@@ -1133,8 +1175,10 @@ void app_main(void)
         }
     };
 
-    ESP_LOGI(TAG, "Initializing LED Inidications");
-    LedIndication ledIndication;
+    ESP_LOGI(TAG, "Initializing LED Indications");
+    uint8_t savedRgbBrightness = nvsManager.readUint8(
+        NVS_KEY_RGB_BRIGHTNESS, LED_DEFAULT_BRIGHTNESS_RAW);
+    ledIndication.setBrightness(savedRgbBrightness);
     ledIndication.init();
 
     // Initialise I2C for RTC early so time is available before WiFi & MQTT
@@ -1172,6 +1216,10 @@ void app_main(void)
                  timeinfo.tm_min,
                  timeinfo.tm_sec);
     }
+
+    // Apply IST day/night segment display brightness (07:00-22:59 -> 50%, 23:00-06:59 -> 30%, fallback -> 50%)
+    evaluateAutoDisplayBrightness(peripheralManager, true);
+    lastAutoBrightnessCheckMs = (uint32_t)(esp_timer_get_time() / 1000);
 
     PumpController pumpController(
         peripheralManager,
@@ -1228,14 +1276,7 @@ void app_main(void)
                 ESP_LOGW(TAG, "Config button long pressed. Signaling to enter config mode.");
                 isInConfigMode = true; // Set flag immediately
                 wifiManager.setConfigMode(true);
-
-                if (peripheralManager.getCurrentMotorState() == ON)
-                {
-                    uint64_t timestamp = 0;
-                    wifiManager.getTimestampMillis(timestamp);
-                    pumpController.turnWaterPumpOff(timestamp, PUMP_STOP_REASON_CONFIG_MODE);
-                    vTaskDelay(pdMS_TO_TICKS(1000));
-                }
+                // Defer blocking turnWaterPumpOff() + delay out of the FreeRTOS timer daemon task
                 xEventGroupSetBits(app_event_group, ENTER_CONFIG_MODE_BIT);
             }
         });
@@ -1249,9 +1290,9 @@ void app_main(void)
                 buzzerControl.playFailureTune();
                 return;
             }
-            if (motorToggleRoutineRunning == true)
+            bool expectedToggle = false;
+            if (!motorToggleRoutineRunning.compare_exchange_strong(expectedToggle, true))
                 return;
-            motorToggleRoutineRunning = true;
             ESP_LOGI(TAG, "Motor toggle button pressed");
             // Logic moved to PumpController::processManualPumpToggle
             // Get current water level and min level for manual control from NVS
@@ -1276,14 +1317,14 @@ void app_main(void)
                 // This might need a more robust handling (e.g. play failure, don't operate)
             }
 
-            uint8_t minLevelForManualCtrl = 0; // Default if NVS fails
-            // nvsManager.getMinWaterLevelToAllowPumpControl(minLevelForManualCtrl); // Ignoring NVS read failure for now for simplicity
+            uint8_t minLevelForManualCtrl = 0; // Default if NVS key is unset or read fails
+            nvsManager.getMinWaterLevelToAllowPumpControl(minLevelForManualCtrl);
 
             uint64_t currentTimestamp = 0;
             wifiManager.getTimestampMillis(currentTimestamp);
 
             pumpController.processManualPumpToggle(currentWaterLevel, minLevelForManualCtrl, currentTimestamp);
-            motorToggleRoutineRunning = false;
+            motorToggleRoutineRunning.store(false);
             // Original logic:
             // if (peripheralManager.getCurrentMotorState() == ON)
             // {
@@ -1501,9 +1542,15 @@ void app_main(void)
         {
             // The return type of this callback function represents whether to
             // return an http 200 OK (if true) or https 500 error if false.
-            WiFiCredentials credential;
-            memcpy(credential.ssid, ssid.c_str(), ssid.length() + 1);
-            memcpy(credential.password, password.c_str(), password.length() + 1);
+            // Validate SSID and password bounds before copying into fixed-size WiFiCredentials
+            if (ssid.empty() || ssid.length() >= MAX_SSID_LEN || password.length() >= MAX_PASSWORD_LEN)
+            {
+                ESP_LOGE(TAG, "Invalid WiFi credential lengths (ssid=%zu, pass=%zu)", ssid.length(), password.length());
+                return false;
+            }
+            WiFiCredentials credential = {};
+            strlcpy(credential.ssid, ssid.c_str(), sizeof(credential.ssid));
+            strlcpy(credential.password, password.c_str(), sizeof(credential.password));
             // Case 1. when credential couldn't be added
             if (nvsManager.addCredential(credential) == false)
                 return false;
@@ -1910,183 +1957,212 @@ void app_main(void)
             cJSON *responseRoot = cJSON_CreateObject();
             cJSON *appliedConfig = cJSON_CreateObject();
 
-            // Process min_water_level_start_pump_cm
+            bool hasMinStart = false, hasMaxStop = false, hasMinControl = false;
+            bool hasSppr = false, hasLockout = false, hasDataTimeout = false;
+            uint8_t newMinStart = 0, newMaxStop = 0, newMinControl = 0;
+            float newSppr = 0.0f;
+            uint32_t newLockout = 0, newDataTimeout = 0;
+
+            // Stage & validate all provided fields at full width before writing to NVS
             cJSON *minStartItem = cJSON_GetObjectItem(requestJson, "min_water_level_start_pump_cm");
             if (minStartItem != NULL && cJSON_IsNumber(minStartItem))
             {
-                uint8_t minStart = (uint8_t)minStartItem->valueint;
-
-                // Validate range (0-100 cm)
-                if (minStart <= 100)
+                double rawVal = minStartItem->valuedouble;
+                if (std::isfinite(rawVal) && rawVal >= 0.0 && rawVal <= 100.0)
                 {
-                    if (nvsManager.setMinWaterLevelToStartPump(minStart))
-                    {
-                        pumpController.updateMinWaterLevelToStartPump(minStart);
-                        cJSON_AddNumberToObject(appliedConfig, "min_water_level_start_pump_cm", minStart);
-                        ESP_LOGI(TAG, "Updated min water level to start pump to %d cm", minStart);
-                    }
-                    else
-                    {
-                        ESP_LOGE(TAG, "Failed to save min water level to start pump to NVS");
-                        success = false;
-                    }
+                    hasMinStart = true;
+                    newMinStart = static_cast<uint8_t>(rawVal);
                 }
                 else
                 {
-                    ESP_LOGE(TAG, "Invalid min water level to start pump: %d (must be 0-100 cm)", minStart);
+                    ESP_LOGE(TAG, "Invalid min water level to start pump: %.2f (must be 0-100)", rawVal);
                     success = false;
                 }
             }
 
-            // Process max_water_level_stop_pump_cm
             cJSON *maxStopItem = cJSON_GetObjectItem(requestJson, "max_water_level_stop_pump_cm");
             if (maxStopItem != NULL && cJSON_IsNumber(maxStopItem))
             {
-                uint8_t maxStop = (uint8_t)maxStopItem->valueint;
-
-                // Validate range (0-100 cm)
-                if (maxStop <= 100)
+                double rawVal = maxStopItem->valuedouble;
+                if (std::isfinite(rawVal) && rawVal >= 0.0 && rawVal <= 100.0)
                 {
-                    if (nvsManager.setMaxWaterLevelToStopPump(maxStop))
-                    {
-                        pumpController.updateMaxWaterLevelToStopPump(maxStop);
-                        cJSON_AddNumberToObject(appliedConfig, "max_water_level_stop_pump_cm", maxStop);
-                        ESP_LOGI(TAG, "Updated max water level to stop pump to %d cm", maxStop);
-                    }
-                    else
-                    {
-                        ESP_LOGE(TAG, "Failed to save max water level to stop pump to NVS");
-                        success = false;
-                    }
+                    hasMaxStop = true;
+                    newMaxStop = static_cast<uint8_t>(rawVal);
                 }
                 else
                 {
-                    ESP_LOGE(TAG, "Invalid max water level to stop pump: %d (must be 0-100 cm)", maxStop);
+                    ESP_LOGE(TAG, "Invalid max water level to stop pump: %.2f (must be 0-100)", rawVal);
                     success = false;
                 }
             }
 
-            // Process min_water_level_allow_control_cm
+            // Cross-field validation BEFORE any NVS write
+            if (success && (hasMinStart || hasMaxStop))
+            {
+                uint8_t effMinStart = hasMinStart ? newMinStart : 0;
+                uint8_t effMaxStop = hasMaxStop ? newMaxStop : 100;
+                if (hasMinStart && !hasMaxStop)
+                {
+                    nvsManager.getMaxWaterLevelToStopPump(effMaxStop);
+                }
+                else if (!hasMinStart && hasMaxStop)
+                {
+                    nvsManager.getMinWaterLevelToStartPump(effMinStart);
+                }
+                if (effMinStart >= effMaxStop)
+                {
+                    ESP_LOGE(TAG, "Invalid pump configuration: min start level (%u) must be less than max stop level (%u)",
+                             effMinStart, effMaxStop);
+                    success = false;
+                }
+            }
+
             cJSON *minControlItem = cJSON_GetObjectItem(requestJson, "min_water_level_allow_control_cm");
             if (minControlItem != NULL && cJSON_IsNumber(minControlItem))
             {
-                uint8_t minControl = (uint8_t)minControlItem->valueint;
-
-                // Validate range (0-100 cm)
-                if (minControl <= 100)
+                double rawVal = minControlItem->valuedouble;
+                if (std::isfinite(rawVal) && rawVal >= 0.0 && rawVal <= 100.0)
                 {
-                    if (nvsManager.setMinWaterLevelToAllowPumpControl(minControl))
-                    {
-                        cJSON_AddNumberToObject(appliedConfig, "min_water_level_allow_control_cm", minControl);
-                        ESP_LOGI(TAG, "Updated min water level to allow pump control to %d cm", minControl);
-                    }
-                    else
-                    {
-                        ESP_LOGE(TAG, "Failed to save min water level to allow pump control to NVS");
-                        success = false;
-                    }
+                    hasMinControl = true;
+                    newMinControl = static_cast<uint8_t>(rawVal);
                 }
                 else
                 {
-                    ESP_LOGE(TAG, "Invalid min water level to allow pump control: %d (must be 0-100 cm)", minControl);
+                    ESP_LOGE(TAG, "Invalid min water level to allow pump control: %.2f (must be 0-100)", rawVal);
                     success = false;
                 }
             }
 
-            // Process max_seconds_per_percent_rise (SPPR)
             cJSON *maxSecondsItem = cJSON_GetObjectItem(requestJson, "max_seconds_per_percent_rise");
             if (maxSecondsItem != NULL && cJSON_IsNumber(maxSecondsItem))
             {
-                uint32_t maxSeconds = (uint32_t)maxSecondsItem->valueint;
-
-                // Validate range (1-100 seconds per percent)
-                if (maxSeconds >= 1 && maxSeconds <= 100)
+                double rawVal = maxSecondsItem->valuedouble;
+                if (std::isfinite(rawVal) && rawVal >= 1.0 && rawVal <= 100.0)
                 {
-                    // Apply ceiling and save to Kalman filter state
-                    float sppr_value = ceilf((float)maxSeconds);
-                    if (nvsManager.setKalmanStateXHat(sppr_value))
-                    {
-                        cJSON_AddNumberToObject(appliedConfig, "max_seconds_per_percent_rise", (int)sppr_value);
-                        ESP_LOGI(TAG, "Updated SPPR to %.0f s/%%", sppr_value);
-                    }
-                    else
-                    {
-                        ESP_LOGE(TAG, "Failed to save SPPR to NVS");
-                        success = false;
-                    }
+                    hasSppr = true;
+                    newSppr = ceilf(static_cast<float>(rawVal));
                 }
                 else
                 {
-                    ESP_LOGE(TAG, "Invalid SPPR: %" PRIu32 " (must be 1-100 s/%%)", maxSeconds);
+                    ESP_LOGE(TAG, "Invalid SPPR: %.2f (must be 1-100 s/%%)", rawVal);
                     success = false;
                 }
             }
 
-            // Process lockout_duration_ms
             cJSON *lockoutDurationItem = cJSON_GetObjectItem(requestJson, "lockout_duration_ms");
             if (lockoutDurationItem != NULL && cJSON_IsNumber(lockoutDurationItem))
             {
-                uint32_t lockoutDuration = (uint32_t)lockoutDurationItem->valueint;
-
-                // Validate range (30 min to 5 hours in milliseconds)
-                if (lockoutDuration >= MANUAL_LOCKOUT_DURATION_MS_MIN && lockoutDuration <= MANUAL_LOCKOUT_DURATION_MS_MAX)
+                double rawVal = lockoutDurationItem->valuedouble;
+                if (std::isfinite(rawVal) &&
+                    rawVal >= (double)MANUAL_LOCKOUT_DURATION_MS_MIN &&
+                    rawVal <= (double)MANUAL_LOCKOUT_DURATION_MS_MAX)
                 {
-                    if (nvsManager.setManualLockoutDurationMs(lockoutDuration) == ESP_OK)
-                    {
-                        pumpController.updateManualLockoutDuration(lockoutDuration);
-                        cJSON_AddNumberToObject(appliedConfig, "lockout_duration_ms", lockoutDuration);
-                        ESP_LOGI(TAG, "Updated lockout duration to %" PRIu32 " ms", lockoutDuration);
-                    }
-                    else
-                    {
-                        ESP_LOGE(TAG, "Failed to save lockout duration to NVS");
-                        success = false;
-                    }
+                    hasLockout = true;
+                    newLockout = static_cast<uint32_t>(rawVal);
                 }
                 else
                 {
-                    ESP_LOGE(TAG, "Invalid lockout duration: %" PRIu32 " (must be %d-%d ms)", 
-                             lockoutDuration, MANUAL_LOCKOUT_DURATION_MS_MIN, MANUAL_LOCKOUT_DURATION_MS_MAX);
+                    ESP_LOGE(TAG, "Invalid lockout duration: %.2f (must be %d-%d ms)",
+                             rawVal, MANUAL_LOCKOUT_DURATION_MS_MIN, MANUAL_LOCKOUT_DURATION_MS_MAX);
                     success = false;
                 }
             }
 
-            // Process data_reception_timeout_ms
             cJSON *dataTimeoutItem = cJSON_GetObjectItem(requestJson, "data_reception_timeout_ms");
             if (dataTimeoutItem != NULL && cJSON_IsNumber(dataTimeoutItem))
             {
-                uint32_t dataTimeout = (uint32_t)dataTimeoutItem->valueint;
-
-                // Validate range (5 seconds to 300 seconds in milliseconds)
-                if (dataTimeout >= 5000 && dataTimeout <= 300000)
+                double rawVal = dataTimeoutItem->valuedouble;
+                if (std::isfinite(rawVal) && rawVal >= 5000.0 && rawVal <= 300000.0)
                 {
-                    if (nvsManager.setDataReceptionTimeout(dataTimeout))
-                    {
-                        cJSON_AddNumberToObject(appliedConfig, "data_reception_timeout_ms", dataTimeout);
-                        ESP_LOGI(TAG, "Updated data reception timeout to %" PRIu32 " ms", dataTimeout);
-                    }
-                    else
-                    {
-                        ESP_LOGE(TAG, "Failed to save data reception timeout to NVS");
-                        success = false;
-                    }
+                    hasDataTimeout = true;
+                    newDataTimeout = static_cast<uint32_t>(rawVal);
                 }
                 else
                 {
-                    ESP_LOGE(TAG, "Invalid data reception timeout: %" PRIu32 " (must be 5000-300000 ms)", dataTimeout);
+                    ESP_LOGE(TAG, "Invalid data reception timeout: %.2f (must be 5000-300000 ms)", rawVal);
                     success = false;
                 }
             }
 
-            // Additional validation: ensure min start level < max stop level
-            if (success && minStartItem != NULL && maxStopItem != NULL)
+            // Persist validated values only when the entire request passed validation
+            if (success && hasMinStart)
             {
-                uint8_t minStart = (uint8_t)minStartItem->valueint;
-                uint8_t maxStop = (uint8_t)maxStopItem->valueint;
-
-                if (minStart >= maxStop)
+                if (nvsManager.setMinWaterLevelToStartPump(newMinStart))
                 {
-                    ESP_LOGE(TAG, "Invalid pump configuration: min start level (%d) must be less than max stop level (%d)", minStart, maxStop);
+                    pumpController.updateMinWaterLevelToStartPump(newMinStart);
+                    cJSON_AddNumberToObject(appliedConfig, "min_water_level_start_pump_cm", newMinStart);
+                    ESP_LOGI(TAG, "Updated min water level to start pump to %u cm", newMinStart);
+                }
+                else
+                {
+                    ESP_LOGE(TAG, "Failed to save min water level to start pump to NVS");
+                    success = false;
+                }
+            }
+            if (success && hasMaxStop)
+            {
+                if (nvsManager.setMaxWaterLevelToStopPump(newMaxStop))
+                {
+                    pumpController.updateMaxWaterLevelToStopPump(newMaxStop);
+                    cJSON_AddNumberToObject(appliedConfig, "max_water_level_stop_pump_cm", newMaxStop);
+                    ESP_LOGI(TAG, "Updated max water level to stop pump to %u cm", newMaxStop);
+                }
+                else
+                {
+                    ESP_LOGE(TAG, "Failed to save max water level to stop pump to NVS");
+                    success = false;
+                }
+            }
+            if (success && hasMinControl)
+            {
+                if (nvsManager.setMinWaterLevelToAllowPumpControl(newMinControl))
+                {
+                    cJSON_AddNumberToObject(appliedConfig, "min_water_level_allow_control_cm", newMinControl);
+                    ESP_LOGI(TAG, "Updated min water level to allow pump control to %u cm", newMinControl);
+                }
+                else
+                {
+                    ESP_LOGE(TAG, "Failed to save min water level to allow pump control to NVS");
+                    success = false;
+                }
+            }
+            if (success && hasSppr)
+            {
+                if (nvsManager.setKalmanStateXHat(newSppr))
+                {
+                    cJSON_AddNumberToObject(appliedConfig, "max_seconds_per_percent_rise", (int)newSppr);
+                    ESP_LOGI(TAG, "Updated SPPR to %.0f s/%%", newSppr);
+                }
+                else
+                {
+                    ESP_LOGE(TAG, "Failed to save SPPR to NVS");
+                    success = false;
+                }
+            }
+            if (success && hasLockout)
+            {
+                if (nvsManager.setManualLockoutDurationMs(newLockout) == ESP_OK)
+                {
+                    pumpController.updateManualLockoutDuration(newLockout);
+                    cJSON_AddNumberToObject(appliedConfig, "lockout_duration_ms", newLockout);
+                    ESP_LOGI(TAG, "Updated lockout duration to %" PRIu32 " ms", newLockout);
+                }
+                else
+                {
+                    ESP_LOGE(TAG, "Failed to save lockout duration to NVS");
+                    success = false;
+                }
+            }
+            if (success && hasDataTimeout)
+            {
+                if (nvsManager.setDataReceptionTimeout(newDataTimeout))
+                {
+                    cJSON_AddNumberToObject(appliedConfig, "data_reception_timeout_ms", newDataTimeout);
+                    ESP_LOGI(TAG, "Updated data reception timeout to %" PRIu32 " ms", newDataTimeout);
+                }
+                else
+                {
+                    ESP_LOGE(TAG, "Failed to save data reception timeout to NVS");
                     success = false;
                 }
             }
@@ -2307,31 +2383,91 @@ void app_main(void)
                 }
             }
             
+            auto parseHex16Strict = [](const char *s, uint16_t &outVal) -> bool {
+                if (s == NULL || strlen(s) != 4) return false;
+                uint16_t acc = 0;
+                for (int i = 0; i < 4; ++i)
+                {
+                    char c = s[i];
+                    uint16_t nibble;
+                    if (c >= '0' && c <= '9') nibble = (uint16_t)(c - '0');
+                    else if (c >= 'a' && c <= 'f') nibble = (uint16_t)(c - 'a' + 10);
+                    else if (c >= 'A' && c <= 'F') nibble = (uint16_t)(c - 'A' + 10);
+                    else return false;
+                    acc = (uint16_t)((acc << 4) | nibble);
+                }
+                if (acc == 0x0000 || acc == 0xFFFF) return false;
+                outVal = acc;
+                return true;
+            };
+            auto isValidHex32Key = [](const char *s) -> bool {
+                if (s == NULL || strnlen(s, 33) != 32) return false;
+                char first = s[0];
+                bool allSame = true;
+                for (int i = 0; i < 32; ++i)
+                {
+                    char c = s[i];
+                    bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                    if (!isHex) return false;
+                    if (c != first &&
+                        !((c >= 'a' && c <= 'f') && (c - 'a' == first - 'A')) &&
+                        !((c >= 'A' && c <= 'F') && (c - 'A' == first - 'a')))
+                    {
+                        allSame = false;
+                    }
+                }
+                return !allSame;
+            };
+
             // Process hardware_id
             cJSON *hardwareIdItem = cJSON_GetObjectItem(requestJson, "hardware_id");
             if (hardwareIdItem != NULL && cJSON_IsString(hardwareIdItem))
             {
-                uint16_t value = (uint16_t)strtol(hardwareIdItem->valuestring, NULL, 16);
-                uartManager.setRFModuleHardwareID(value);
-                cJSON_AddStringToObject(appliedConfig, "hardware_id", hardwareIdItem->valuestring);
+                uint16_t value = 0;
+                if (parseHex16Strict(hardwareIdItem->valuestring, value))
+                {
+                    uartManager.setRFModuleHardwareID(value);
+                    cJSON_AddStringToObject(appliedConfig, "hardware_id", hardwareIdItem->valuestring);
+                }
+                else
+                {
+                    ESP_LOGE(TAG, "Invalid hardware_id: must be 4 hex digits and not 0000/FFFF");
+                    success = false;
+                }
             }
             
             // Process network_id
             cJSON *networkIdItem = cJSON_GetObjectItem(requestJson, "network_id");
             if (networkIdItem != NULL && cJSON_IsString(networkIdItem))
             {
-                uint16_t value = (uint16_t)strtol(networkIdItem->valuestring, NULL, 16);
-                uartManager.setRFModuleNetworkID(value);
-                cJSON_AddStringToObject(appliedConfig, "network_id", networkIdItem->valuestring);
+                uint16_t value = 0;
+                if (parseHex16Strict(networkIdItem->valuestring, value))
+                {
+                    uartManager.setRFModuleNetworkID(value);
+                    cJSON_AddStringToObject(appliedConfig, "network_id", networkIdItem->valuestring);
+                }
+                else
+                {
+                    ESP_LOGE(TAG, "Invalid network_id: must be 4 hex digits and not 0000/FFFF");
+                    success = false;
+                }
             }
             
             // Process destination_id
             cJSON *destinationIdItem = cJSON_GetObjectItem(requestJson, "destination_id");
             if (destinationIdItem != NULL && cJSON_IsString(destinationIdItem))
             {
-                uint16_t value = (uint16_t)strtol(destinationIdItem->valuestring, NULL, 16);
-                uartManager.setRFModuleDestinationID(value);
-                cJSON_AddStringToObject(appliedConfig, "destination_id", destinationIdItem->valuestring);
+                uint16_t value = 0;
+                if (parseHex16Strict(destinationIdItem->valuestring, value))
+                {
+                    uartManager.setRFModuleDestinationID(value);
+                    cJSON_AddStringToObject(appliedConfig, "destination_id", destinationIdItem->valuestring);
+                }
+                else
+                {
+                    ESP_LOGE(TAG, "Invalid destination_id: must be 4 hex digits and not 0000/FFFF");
+                    success = false;
+                }
             }
             
             // Process encryption_key
@@ -2339,10 +2475,15 @@ void app_main(void)
             if (encryptionKeyItem != NULL && cJSON_IsString(encryptionKeyItem))
             {
                 char *keyStr = encryptionKeyItem->valuestring;
-                if (strlen(keyStr) == 32)
+                if (isValidHex32Key(keyStr))
                 {
                     uartManager.setRFModule128bitEncryptionKey(keyStr);
                     cJSON_AddStringToObject(appliedConfig, "encryption_key", keyStr);
+                }
+                else
+                {
+                    ESP_LOGE(TAG, "Invalid encryption_key: must be 32 non-trivial hex digits");
+                    success = false;
                 }
             }
             
@@ -2363,6 +2504,161 @@ void app_main(void)
             cJSON_Delete(requestJson);
             
             return (jsonResultStringHolder != NULL);
+        });
+
+    // Schedule Config GET callback
+    httpsServer.setScheduleConfigGetCallback(
+        [&](char *&jsonResultStringHolder) -> bool
+        {
+            cJSON *root = cJSON_CreateObject();
+            if (root == NULL) return false;
+
+            cJSON_AddBoolToObject(root, "schedulesEnabled", scheduleManager.isSchedulesEnabled());
+
+            cJSON *schedulesArr = scheduleManager.getSchedulesJson();
+            if (schedulesArr != NULL)
+            {
+                cJSON_AddItemToObject(root, "schedules", schedulesArr);
+            }
+            else
+            {
+                cJSON_AddItemToObject(root, "schedules", cJSON_CreateArray());
+            }
+
+            jsonResultStringHolder = cJSON_PrintUnformatted(root);
+            cJSON_Delete(root);
+            return (jsonResultStringHolder != NULL);
+        });
+
+    // Schedule Config POST callback (Add single schedule)
+    httpsServer.setScheduleConfigPostCallback(
+        [&](const char *jsonRequest, char *&jsonResultStringHolder) -> bool
+        {
+            if (jsonRequest == NULL) return false;
+            cJSON *requestJson = cJSON_Parse(jsonRequest);
+            if (requestJson == NULL) return false;
+
+            cJSON *scheduleItem = cJSON_GetObjectItem(requestJson, "schedule");
+            if (scheduleItem == NULL || !cJSON_IsObject(scheduleItem))
+            {
+                cJSON_Delete(requestJson);
+                return false;
+            }
+
+            cJSON *idItem = cJSON_GetObjectItem(scheduleItem, "id");
+            if (idItem == NULL || !cJSON_IsNumber(idItem) ||
+                !std::isfinite(idItem->valuedouble) ||
+                idItem->valuedouble < 0.0 || idItem->valuedouble >= (double)ScheduleManager::MAX_SCHEDULES)
+            {
+                cJSON_Delete(requestJson);
+                return false;
+            }
+
+            uint8_t id = static_cast<uint8_t>(idItem->valuedouble);
+            bool success = scheduleManager.addSchedule(id, scheduleItem);
+
+            cJSON *responseRoot = cJSON_CreateObject();
+            if (success)
+            {
+                cJSON_AddStringToObject(responseRoot, "message", "Schedule added");
+                cJSON_AddNumberToObject(responseRoot, "addedId", id);
+            }
+            else
+            {
+                cJSON_AddStringToObject(responseRoot, "message", "Failed to add schedule");
+            }
+            cJSON_AddNumberToObject(responseRoot, "schedulesCount", scheduleManager.getActiveScheduleCount());
+
+            jsonResultStringHolder = cJSON_PrintUnformatted(responseRoot);
+            cJSON_Delete(responseRoot);
+            cJSON_Delete(requestJson);
+            return success;
+        });
+
+    // Schedule Config PUT callback (Edit schedule or toggle master)
+    httpsServer.setScheduleConfigPutCallback(
+        [&](const char *jsonRequest, char *&jsonResultStringHolder) -> bool
+        {
+            if (jsonRequest == NULL) return false;
+            cJSON *requestJson = cJSON_Parse(jsonRequest);
+            if (requestJson == NULL) return false;
+
+            bool success = true;
+            cJSON *responseRoot = cJSON_CreateObject();
+
+            // Handle master toggle if present
+            cJSON *masterItem = cJSON_GetObjectItem(requestJson, "schedulesEnabled");
+            if (masterItem != NULL && cJSON_IsBool(masterItem))
+            {
+                scheduleManager.setSchedulesEnabled(cJSON_IsTrue(masterItem));
+                cJSON_AddBoolToObject(responseRoot, "schedulesEnabled", scheduleManager.isSchedulesEnabled());
+            }
+
+            // Handle schedule edit if present
+            cJSON *scheduleItem = cJSON_GetObjectItem(requestJson, "schedule");
+            if (scheduleItem != NULL && cJSON_IsObject(scheduleItem))
+            {
+                cJSON *idItem = cJSON_GetObjectItem(scheduleItem, "id");
+                if (idItem != NULL && cJSON_IsNumber(idItem) &&
+                    std::isfinite(idItem->valuedouble) &&
+                    idItem->valuedouble >= 0.0 && idItem->valuedouble < (double)ScheduleManager::MAX_SCHEDULES)
+                {
+                    uint8_t id = static_cast<uint8_t>(idItem->valuedouble);
+                    success = scheduleManager.editSchedule(id, scheduleItem);
+                    if (success)
+                    {
+                        cJSON_AddStringToObject(responseRoot, "message", "Schedule updated");
+                    }
+                    else
+                    {
+                        cJSON_AddStringToObject(responseRoot, "message", "Failed to update schedule");
+                    }
+                }
+                else
+                {
+                    success = false;
+                    cJSON_AddStringToObject(responseRoot, "message", "Invalid or missing schedule id");
+                }
+            }
+            else if (masterItem != NULL)
+            {
+                cJSON_AddStringToObject(responseRoot, "message", "Master toggle updated");
+            }
+            else
+            {
+                success = false;
+                cJSON_AddStringToObject(responseRoot, "message", "Missing schedule or schedulesEnabled");
+            }
+
+            cJSON_AddNumberToObject(responseRoot, "schedulesCount", scheduleManager.getActiveScheduleCount());
+
+            jsonResultStringHolder = cJSON_PrintUnformatted(responseRoot);
+            cJSON_Delete(responseRoot);
+            cJSON_Delete(requestJson);
+            return success;
+        });
+
+    // Schedule Config DELETE callback (Delete schedule by id)
+    httpsServer.setScheduleConfigDeleteCallback(
+        [&](uint8_t id, char *&jsonResultStringHolder) -> bool
+        {
+            bool success = scheduleManager.deleteSchedule(id);
+
+            cJSON *responseRoot = cJSON_CreateObject();
+            if (success)
+            {
+                cJSON_AddStringToObject(responseRoot, "message", "Schedule deleted");
+                cJSON_AddNumberToObject(responseRoot, "deletedId", id);
+            }
+            else
+            {
+                cJSON_AddStringToObject(responseRoot, "message", "Failed to delete schedule");
+            }
+            cJSON_AddNumberToObject(responseRoot, "schedulesCount", scheduleManager.getActiveScheduleCount());
+
+            jsonResultStringHolder = cJSON_PrintUnformatted(responseRoot);
+            cJSON_Delete(responseRoot);
+            return success;
         });
 
     //////////////////////////////////////////////////////////////////////////
@@ -2398,7 +2694,7 @@ void app_main(void)
                 return false; // Prevent OTA update while pump is running
             }
 
-            // Rule 2: Check if water level is below the 25% safety threshold
+            // Rule 2: Check if water level is below the 10% safety threshold (THRES)
             uint8_t currentLevel = 0;
             SensorData *data = nullptr;
             if (sensorDataRepo.getSensorData(data) == DATA_FETCH_SUCCESS && data != nullptr)
@@ -2411,17 +2707,17 @@ void app_main(void)
                 currentLevel = waterLevelMedianFilter.isReady() ? waterLevelMedianFilter.getFilteredLevel() : 0;
             }
 
-            if (currentLevel < 25)
+            if (currentLevel < 10)
             {
-                ESP_LOGW(TAG, "OTA update available but water level (%d%%) is below 25%% safety threshold. Enqueuing OTA update in priority queue for retry.", currentLevel);
+                ESP_LOGW(TAG, "OTA update available but water level (%d%%) is below 10%% safety threshold (THRES). Enqueuing OTA update in priority queue for retry.", currentLevel);
                 systemTaskManager.enqueueTask(TASK_TYPE_OTA_UPDATE, PRIORITY_OTA_UPDATE, [&]() {
                     otaManager.triggerUpdateCheck();
                 });
                 return false;
             }
 
-            ESP_LOGI(TAG, "OTA update conditions met (Pump OFF, Water Level %d%% >= 25%%). Allowing OTA update to proceed.", currentLevel);
-            return true; // Allow OTA update when pump is OFF and water level >= 25%
+            ESP_LOGI(TAG, "OTA update conditions met (Pump OFF, Water Level %d%% >= 10%%). Allowing OTA update to proceed.", currentLevel);
+            return true; // Allow OTA update when pump is OFF and water level >= 10%
         });
     otaManager.setOnOTAUpdateStartedListener(
         [&](const char* currentVersion, const char* newVersion) -> void
@@ -2508,7 +2804,7 @@ void app_main(void)
             ESP_LOGW(TAG, "Command Received from server with response topic : %s | type : %s | valueType : %s",
                      responseTopicString,
                      deviceCommandTypeToString(commandType),
-                     valueType == 0x02 ? "Integer" : (valueType == 0x01 ? "Float" : "Invalid Value Type"));
+                     valueType == 0x02 ? "Integer" : (valueType == 0x01 ? "Float" : (valueType == 0x03 ? "cJSON" : "Invalid Value Type")));
 
             // Switch through the command types and execute the corresponding command with the necessary response
             switch (commandType)
@@ -2529,7 +2825,12 @@ void app_main(void)
                     ESP_LOGE(TAG, "Invalid value type provided for this command");
                     return false;
                 }
-                motorToggleRoutineRunning = true;
+                bool expectedToggle = false;
+                if (!motorToggleRoutineRunning.compare_exchange_strong(expectedToggle, true))
+                {
+                    ESP_LOGW(TAG, "Motor toggle routine already running; rejecting concurrent MQTT toggle command");
+                    return false;
+                }
                 // Step 2 : If the request if to simply turn the water pump off,
                 uint64_t cmdTimestamp = 0;
                 wifiManager.getTimestampMillis(cmdTimestamp);
@@ -2537,7 +2838,7 @@ void app_main(void)
                 if (*value == 1) // Turn OFF
                 {
                     pumpController.turnWaterPumpOff(cmdTimestamp, PUMP_STOP_REASON_REMOTE_COMMAND);
-                    motorToggleRoutineRunning = false;
+                    motorToggleRoutineRunning.store(false);
                     return true;
                 }
                 else if (*value == 255) // Turn ON
@@ -2552,21 +2853,34 @@ void app_main(void)
                     {
                         ESP_LOGW(TAG, "MQTT pump start command rejected due to high water level.");
                     }
-                    motorToggleRoutineRunning = false;
+                    motorToggleRoutineRunning.store(false);
                     return success;
                 }
             }
             break;
             case COMMAND_TYPE_CHECK_NEW_FIRMWARE:
             {
+                if (systemTaskManager.isTaskQueuedOrRunning(TASK_TYPE_OTA_UPDATE) || otaManager.isOTAUpdateRunning())
+                {
+                    ESP_LOGW(TAG, "Rejecting COMMAND_TYPE_CHECK_NEW_FIRMWARE: OTA update is already queued or in progress");
+                    return false;
+                }
                 otaManager.triggerUpdateCheck();
                 return true;
             }
             break;
             case COMMAND_TYPE_UPDATE_DATA_RECEPTION_TIMEOUT:
             {
-                if (valueType == 0x02) // Check if the value is an integer
-                    return nvsManager.setDataReceptionTimeout(static_cast<uint32_t>(*value));
+                if (valueType == 0x02 && value != NULL)
+                {
+                    uint32_t timeoutVal = static_cast<uint32_t>(*value);
+                    if (timeoutVal < 5000 || timeoutVal > 300000)
+                    {
+                        ESP_LOGE(TAG, "Invalid data reception timeout: %" PRIu32 " (must be 5000-300000 ms)", timeoutVal);
+                        return false;
+                    }
+                    return nvsManager.setDataReceptionTimeout(timeoutVal);
+                }
                 else
                 {
                     ESP_LOGE(TAG, "Invalid value type provided for this command");
@@ -2576,9 +2890,14 @@ void app_main(void)
             break;
             case COMMAND_TYPE_UPDATE_MIN_WATER_LEVEL:
             {
-                if (valueType == 0x02) // Check if the value is an integer
+                if (valueType == 0x02 && value != NULL)
                 {
-                    uint8_t level = (uint8_t)*value;
+                    if (*value > 100)
+                    {
+                        ESP_LOGE(TAG, "Invalid min water level: %" PRIu32 " (must be 0-100)", *value);
+                        return false;
+                    }
+                    uint8_t level = static_cast<uint8_t>(*value);
                     if (nvsManager.setMinWaterLevelToStartPump(level))
                     {
                         pumpController.updateMinWaterLevelToStartPump(level);
@@ -2600,9 +2919,14 @@ void app_main(void)
             break;
             case COMMAND_TYPE_UPDATE_MAX_WATER_LEVEL:
             {
-                if (valueType == 0x02) // Check if the value is an integer
+                if (valueType == 0x02 && value != NULL)
                 {
-                    uint8_t level = (uint8_t)*value;
+                    if (*value > 100)
+                    {
+                        ESP_LOGE(TAG, "Invalid max water level: %" PRIu32 " (must be 0-100)", *value);
+                        return false;
+                    }
+                    uint8_t level = static_cast<uint8_t>(*value);
                     if (nvsManager.setMaxWaterLevelToStopPump(level))
                     {
                         pumpController.updateMaxWaterLevelToStopPump(level);
@@ -2624,8 +2948,15 @@ void app_main(void)
             break;
             case COMMAND_TYPE_UPDATE_ALLOWED_WL_CONTROL_PUMP:
             {
-                if (valueType == 0x02) // Check if the value is an integer
-                    return nvsManager.setMinWaterLevelToAllowPumpControl((uint8_t)*value);
+                if (valueType == 0x02 && value != NULL)
+                {
+                    if (*value > 100)
+                    {
+                        ESP_LOGE(TAG, "Invalid min allowed water level: %" PRIu32 " (must be 0-100)", *value);
+                        return false;
+                    }
+                    return nvsManager.setMinWaterLevelToAllowPumpControl(static_cast<uint8_t>(*value));
+                }
                 else
                 {
                     ESP_LOGE(TAG, "Invalid value type provided for this command");
@@ -2635,10 +2966,19 @@ void app_main(void)
             break;
             case COMMAND_TYPE_UPDATE_MANUAL_LOCKOUT_DURATION:
             {
-                if (valueType == 0x02) // Check if the value is an integer
+                if (valueType == 0x02 && value != NULL)
                 {
                     uint32_t duration_in_minutes = *value;
-                    uint32_t duration_ms = duration_in_minutes * 60 * 1000;
+                    if (duration_in_minutes < (MANUAL_LOCKOUT_DURATION_MS_MIN / 60000U) ||
+                        duration_in_minutes > (MANUAL_LOCKOUT_DURATION_MS_MAX / 60000U))
+                    {
+                        ESP_LOGE(TAG, "Invalid lockout duration: %" PRIu32 " min (must be %u-%u)",
+                                 duration_in_minutes,
+                                 (unsigned)(MANUAL_LOCKOUT_DURATION_MS_MIN / 60000U),
+                                 (unsigned)(MANUAL_LOCKOUT_DURATION_MS_MAX / 60000U));
+                        return false;
+                    }
+                    uint32_t duration_ms = static_cast<uint32_t>((uint64_t)duration_in_minutes * 60ULL * 1000ULL);
                     
                     esp_err_t err = nvsManager.setManualLockoutDurationMs(duration_ms);
                     if (err != ESP_OK)
@@ -2660,10 +3000,19 @@ void app_main(void)
             break;
             case COMMAND_TYPE_UPDATE_MAX_SECONDS_PER_PERCENT_RISE:
             {
-                if (valueType == 0x02) // Check if the value is an integer
+                if (valueType == 0x02 && value != NULL)
                 {
+                    if (*value < 1 || *value > 100)
+                    {
+                        ESP_LOGE(TAG, "Invalid SPPR value: %" PRIu32 " (must be 1-100)", *value);
+                        return false;
+                    }
                     // Apply ceiling to the SPPR value before saving
                     float sppr_value = ceilf((float)*value);
+                    if (!std::isfinite(sppr_value) || sppr_value <= 0.0f)
+                    {
+                        return false;
+                    }
                     
                     // Use the correct Kalman filter state function (not the deprecated setMaxSecondsPerPercentRise)
                     if (nvsManager.setKalmanStateXHat(sppr_value))
@@ -2782,41 +3131,65 @@ void app_main(void)
 
                 bool anyApplied = false;
 
-                // 1. minWaterLevel (uint8_t)
+                // 1. minWaterLevel (uint8_t, 0-100)
                 cJSON *minWlItem = cJSON_GetObjectItem(configObj, "minWaterLevel");
                 if (minWlItem != NULL && cJSON_IsNumber(minWlItem))
                 {
-                    uint8_t level = (uint8_t)minWlItem->valueint;
-                    if (nvsManager.setMinWaterLevelToStartPump(level))
+                    double rawVal = minWlItem->valuedouble;
+                    if (std::isfinite(rawVal) && rawVal >= 0.0 && rawVal <= 100.0)
                     {
-                        pumpController.updateMinWaterLevelToStartPump(level);
-                        ESP_LOGI(TAG, "Updated min water level to start pump: %d%%", level);
-                        anyApplied = true;
+                        uint8_t level = static_cast<uint8_t>(rawVal);
+                        if (nvsManager.setMinWaterLevelToStartPump(level))
+                        {
+                            pumpController.updateMinWaterLevelToStartPump(level);
+                            ESP_LOGI(TAG, "Updated min water level to start pump: %u%%", level);
+                            anyApplied = true;
+                        }
+                    }
+                    else
+                    {
+                        ESP_LOGW(TAG, "Ignoring out-of-range minWaterLevel: %.2f", rawVal);
                     }
                 }
 
-                // 2. maxWaterLevel (uint8_t)
+                // 2. maxWaterLevel (uint8_t, 0-100)
                 cJSON *maxWlItem = cJSON_GetObjectItem(configObj, "maxWaterLevel");
                 if (maxWlItem != NULL && cJSON_IsNumber(maxWlItem))
                 {
-                    uint8_t level = (uint8_t)maxWlItem->valueint;
-                    if (nvsManager.setMaxWaterLevelToStopPump(level))
+                    double rawVal = maxWlItem->valuedouble;
+                    if (std::isfinite(rawVal) && rawVal >= 0.0 && rawVal <= 100.0)
                     {
-                        pumpController.updateMaxWaterLevelToStopPump(level);
-                        ESP_LOGI(TAG, "Updated max water level to stop pump: %d%%", level);
-                        anyApplied = true;
+                        uint8_t level = static_cast<uint8_t>(rawVal);
+                        if (nvsManager.setMaxWaterLevelToStopPump(level))
+                        {
+                            pumpController.updateMaxWaterLevelToStopPump(level);
+                            ESP_LOGI(TAG, "Updated max water level to stop pump: %u%%", level);
+                            anyApplied = true;
+                        }
+                    }
+                    else
+                    {
+                        ESP_LOGW(TAG, "Ignoring out-of-range maxWaterLevel: %.2f", rawVal);
                     }
                 }
 
-                // 3. minWaterLevelAllowControl (uint8_t)
+                // 3. minWaterLevelAllowControl (uint8_t, 0-100)
                 cJSON *minAllowItem = cJSON_GetObjectItem(configObj, "minWaterLevelAllowControl");
                 if (minAllowItem != NULL && cJSON_IsNumber(minAllowItem))
                 {
-                    uint8_t level = (uint8_t)minAllowItem->valueint;
-                    if (nvsManager.setMinWaterLevelToAllowPumpControl(level))
+                    double rawVal = minAllowItem->valuedouble;
+                    if (std::isfinite(rawVal) && rawVal >= 0.0 && rawVal <= 100.0)
                     {
-                        ESP_LOGI(TAG, "Updated min water level allow control: %d%%", level);
-                        anyApplied = true;
+                        uint8_t level = static_cast<uint8_t>(rawVal);
+                        if (nvsManager.setMinWaterLevelToAllowPumpControl(level))
+                        {
+                            ESP_LOGI(TAG, "Updated min water level allow control: %u%%", level);
+                            anyApplied = true;
+                        }
+                    }
+                    else
+                    {
+                        ESP_LOGW(TAG, "Ignoring out-of-range minWaterLevelAllowControl: %.2f", rawVal);
                     }
                 }
 
@@ -2837,22 +3210,42 @@ void app_main(void)
                 cJSON *durationMinItem = cJSON_GetObjectItem(configObj, "lockoutDuration");
                 if (durationMsItem != NULL && cJSON_IsNumber(durationMsItem))
                 {
-                    uint32_t ms = (uint32_t)durationMsItem->valueint;
-                    if (nvsManager.setManualLockoutDurationMs(ms) == ESP_OK)
+                    double rawVal = durationMsItem->valuedouble;
+                    if (std::isfinite(rawVal) &&
+                        rawVal >= (double)MANUAL_LOCKOUT_DURATION_MS_MIN &&
+                        rawVal <= (double)MANUAL_LOCKOUT_DURATION_MS_MAX)
                     {
-                        pumpController.updateManualLockoutDuration(ms);
-                        ESP_LOGI(TAG, "Updated lockout duration: %" PRIu32 " ms", ms);
-                        anyApplied = true;
+                        uint32_t ms = static_cast<uint32_t>(rawVal);
+                        if (nvsManager.setManualLockoutDurationMs(ms) == ESP_OK)
+                        {
+                            pumpController.updateManualLockoutDuration(ms);
+                            ESP_LOGI(TAG, "Updated lockout duration: %" PRIu32 " ms", ms);
+                            anyApplied = true;
+                        }
+                    }
+                    else
+                    {
+                        ESP_LOGW(TAG, "Ignoring out-of-range lockoutDurationMs: %.2f", rawVal);
                     }
                 }
                 else if (durationMinItem != NULL && cJSON_IsNumber(durationMinItem))
                 {
-                    uint32_t ms = (uint32_t)durationMinItem->valueint * 60000;
-                    if (nvsManager.setManualLockoutDurationMs(ms) == ESP_OK)
+                    double rawMin = durationMinItem->valuedouble;
+                    if (std::isfinite(rawMin) &&
+                        rawMin >= (double)(MANUAL_LOCKOUT_DURATION_MS_MIN / 60000U) &&
+                        rawMin <= (double)(MANUAL_LOCKOUT_DURATION_MS_MAX / 60000U))
                     {
-                        pumpController.updateManualLockoutDuration(ms);
-                        ESP_LOGI(TAG, "Updated lockout duration: %" PRIu32 " ms (%d mins)", ms, durationMinItem->valueint);
-                        anyApplied = true;
+                        uint32_t ms = static_cast<uint32_t>(rawMin * 60000.0);
+                        if (nvsManager.setManualLockoutDurationMs(ms) == ESP_OK)
+                        {
+                            pumpController.updateManualLockoutDuration(ms);
+                            ESP_LOGI(TAG, "Updated lockout duration: %" PRIu32 " ms (%.0f mins)", ms, rawMin);
+                            anyApplied = true;
+                        }
+                    }
+                    else
+                    {
+                        ESP_LOGW(TAG, "Ignoring out-of-range lockoutDuration: %.2f mins", rawMin);
                     }
                 }
 
@@ -2866,27 +3259,85 @@ void app_main(void)
                     anyApplied = true;
                 }
 
-                // 7. dataReceptionTimeout (uint32_t)
+                // 7. dataReceptionTimeout (uint32_t, 5000-300000 ms)
                 cJSON *drtItem = cJSON_GetObjectItem(configObj, "dataReceptionTimeout");
                 if (drtItem != NULL && cJSON_IsNumber(drtItem))
                 {
-                    uint32_t timeoutVal = (uint32_t)drtItem->valueint;
-                    if (nvsManager.setDataReceptionTimeout(timeoutVal))
+                    double rawVal = drtItem->valuedouble;
+                    if (std::isfinite(rawVal) && rawVal >= 5000.0 && rawVal <= 300000.0)
                     {
-                        ESP_LOGI(TAG, "Updated data reception timeout: %" PRIu32, timeoutVal);
-                        anyApplied = true;
+                        uint32_t timeoutVal = static_cast<uint32_t>(rawVal);
+                        if (nvsManager.setDataReceptionTimeout(timeoutVal))
+                        {
+                            ESP_LOGI(TAG, "Updated data reception timeout: %" PRIu32, timeoutVal);
+                            anyApplied = true;
+                        }
+                    }
+                    else
+                    {
+                        ESP_LOGW(TAG, "Ignoring out-of-range dataReceptionTimeout: %.2f", rawVal);
                     }
                 }
 
-                // 8. primingPeriodMs (uint32_t)
+                // 8. primingPeriodMs (uint32_t, 0-600000 ms)
                 cJSON *primingItem = cJSON_GetObjectItem(configObj, "primingPeriodMs");
                 if (primingItem != NULL && cJSON_IsNumber(primingItem))
                 {
-                    uint32_t primingVal = (uint32_t)primingItem->valueint;
-                    if (nvsManager.setPrimingPeriodMs(primingVal))
+                    double rawVal = primingItem->valuedouble;
+                    if (std::isfinite(rawVal) && rawVal >= 0.0 && rawVal <= 600000.0)
                     {
-                        ESP_LOGI(TAG, "Updated priming period: %" PRIu32 " ms", primingVal);
+                        uint32_t primingVal = static_cast<uint32_t>(rawVal);
+                        if (nvsManager.setPrimingPeriodMs(primingVal))
+                        {
+                            ESP_LOGI(TAG, "Updated priming period: %" PRIu32 " ms", primingVal);
+                            anyApplied = true;
+                        }
+                    }
+                    else
+                    {
+                        ESP_LOGW(TAG, "Ignoring out-of-range primingPeriodMs: %.2f", rawVal);
+                    }
+                }
+
+                // 9. displayBrightness (uint8_t: 0-100%, mapped to 0-90% PWM duty)
+                cJSON *displayBrightItem = cJSON_GetObjectItem(configObj, "displayBrightness");
+                if (displayBrightItem != NULL && cJSON_IsNumber(displayBrightItem))
+                {
+                    int rawVal = displayBrightItem->valueint;
+                    if (rawVal >= 0 && rawVal <= 100)
+                    {
+                        uint8_t brightness = (uint8_t)rawVal;
+                        peripheralManager.setDisplayBrightness(brightness);
+                        if (nvsManager.writeUint8(NVS_KEY_DISPLAY_BRIGHTNESS, brightness) != ESP_OK)
+                        {
+                            ESP_LOGW(TAG, "Failed to persist display brightness %u%% to NVS", brightness);
+                        }
                         anyApplied = true;
+                    }
+                    else
+                    {
+                        ESP_LOGW(TAG, "Invalid displayBrightness value: %d (expected 0-100)", rawVal);
+                    }
+                }
+
+                // 10. rgbBrightness (uint8_t: 0-255, mapped to 0-100% in app)
+                cJSON *rgbBrightItem = cJSON_GetObjectItem(configObj, "rgbBrightness");
+                if (rgbBrightItem != NULL && cJSON_IsNumber(rgbBrightItem))
+                {
+                    int rawVal = rgbBrightItem->valueint;
+                    if (rawVal >= 0 && rawVal <= 255)
+                    {
+                        uint8_t brightness = (uint8_t)rawVal;
+                        ledIndication.setBrightness(brightness);
+                        if (nvsManager.writeUint8(NVS_KEY_RGB_BRIGHTNESS, brightness) != ESP_OK)
+                        {
+                            ESP_LOGW(TAG, "Failed to persist RGB brightness %u to NVS", brightness);
+                        }
+                        anyApplied = true;
+                    }
+                    else
+                    {
+                        ESP_LOGW(TAG, "Invalid rgbBrightness value: %d (expected 0-255)", rawVal);
                     }
                 }
 
@@ -2896,18 +3347,24 @@ void app_main(void)
             case COMMAND_TYPE_RESET_RECEIVER_DEVICE:
             {
                 ESP_LOGE(TAG, "Resetting the receiver device upon receiving mqtt command");
-                xTaskCreate(
+                BaseType_t res = xTaskCreate(
                     delayed_restart_task,
                     "restart_task",
                     RESTART_TASK_STACK_DEPTH,
                     (void *)RESTART_DELAY_MS,
                     5,
                     NULL);
+                return (res == pdPASS);
             }
             break;
             case COMMAND_TYPE_RESET_TRANSMITTER_DEVICE:
             {
                 ResetCommandData *commandData = (ResetCommandData *)malloc(sizeof(ResetCommandData));
+                if (commandData == NULL)
+                {
+                    ESP_LOGE(TAG, "Failed to allocate ResetCommandData");
+                    return false;
+                }
                 commandData->dataType = TYPE_COMMAND_DATA;
                 commandData->commandType = COMMAND_TYPE_RESET_DEVICE;
                 uint8_t checksum = sensorDataRepo.getChecksum((char *)commandData, sizeof(ResetCommandData) - 1);
@@ -3209,6 +3666,19 @@ void app_main(void)
             break;
             case REQUEST_TYPE_RECEIVER_WIFI_SCAN:
             {
+                if (systemTaskManager.isTaskQueuedOrRunning(TASK_TYPE_WIFI_SCAN))
+                {
+                    ESP_LOGW(TAG, "WiFi scan request rejected: Task is already queued or in progress");
+                    const char *busyResponse = "{\"type\":70,\"status\":429,\"message\":\"WiFi scan already queued or in progress\"}";
+                    size_t len = strlen(busyResponse) + 1;
+                    responseStringHolder = (char *)malloc(len);
+                    if (responseStringHolder != NULL)
+                    {
+                        memcpy(responseStringHolder, busyResponse, len);
+                    }
+                    return false;
+                }
+
                 // Optimized: Avoid double JSON serialization to reduce stack usage
                 // Previously: getWiFiScanResultInJson() -> cJSON_Parse() -> cJSON_AddItem -> cJSON_Print()
                 // Now: getWiFiScanResultInJson() -> string concatenation (no cJSON recursion)
@@ -3421,13 +3891,17 @@ void app_main(void)
 
                 cJSON_AddNumberToObject(root, "type", REQUEST_TYPE_SCHEDULES);
                 cJSON_AddNumberToObject(root, "status", RESPONSE_TYPE_REQUEST_SUCCEEDED);
-                cJSON_AddBoolToObject(root, "schedulesEnabled", scheduleManager.isSchedulesEnabled());
+
+                cJSON *responseRoot = cJSON_CreateObject();
+                cJSON_AddBoolToObject(responseRoot, "schedulesEnabled", scheduleManager.isSchedulesEnabled());
 
                 cJSON *schedulesArr = scheduleManager.getSchedulesJson();
                 if (schedulesArr != NULL)
                 {
-                    cJSON_AddItemToObject(root, "response", schedulesArr);
+                    cJSON_AddItemToObject(responseRoot, "schedules", schedulesArr);
                 }
+
+                cJSON_AddItemToObject(root, "response", responseRoot);
 
                 responseStringHolder = cJSON_PrintUnformatted(root);
                 cJSON_Delete(root);
@@ -3512,6 +3986,10 @@ void app_main(void)
                 {
                     cJSON_AddNumberToObject(configDataObj, "primingPeriodMs", primingMs);
                 }
+
+                // Display & RGB LED brightness
+                cJSON_AddNumberToObject(configDataObj, "displayBrightness", peripheralManager.getDisplayBrightness());
+                cJSON_AddNumberToObject(configDataObj, "rgbBrightness", ledIndication.getBrightness());
 
                 // Lockout Status
                 LockoutInfo lockoutInfo = pumpController.getLockoutStatus();
@@ -3902,6 +4380,8 @@ void app_main(void)
 #endif
 
             ledIndication.updateWifiStaStatus(WifiStaAppStatus::WIFI_STA_CONNECTED); // WiFi Connected
+            s_consecutiveAuthFails = 0;
+            s_lastAuthFailSsid.clear();
             ledIndication.updateMqttStatus(MqttAppStatus::MQTT_CONNECTING);          // MQTT Trying to Connect
 
             if (mqttManager.isConnected() == false)
@@ -3932,8 +4412,28 @@ void app_main(void)
 
             if (reason == WIFI_REASON_AUTH_FAIL)
             {
-                ESP_LOGE(TAG, "Authentication failed for SSID: %s. Deleting credentials.", ssid.c_str());
-                nvsManager.deleteCredentialWithSSID(ssid);
+                if (s_lastAuthFailSsid != ssid)
+                {
+                    s_lastAuthFailSsid = ssid;
+                    s_consecutiveAuthFails = 1;
+                }
+                else
+                {
+                    s_consecutiveAuthFails++;
+                }
+                if (s_consecutiveAuthFails >= 5)
+                {
+                    ESP_LOGE(TAG, "Authentication failed %u consecutive times for SSID: %s. Deleting credentials.",
+                             s_consecutiveAuthFails, ssid.c_str());
+                    nvsManager.deleteCredentialWithSSID(ssid);
+                    s_consecutiveAuthFails = 0;
+                    s_lastAuthFailSsid.clear();
+                }
+                else
+                {
+                    ESP_LOGW(TAG, "Authentication failed (%u/5) for SSID: %s. Retaining credentials to prevent spoofed-disconnect DoS.",
+                             s_consecutiveAuthFails, ssid.c_str());
+                }
             }
 
             ESP_LOGI(TAG, "Before MQTT disconnect, free heap: %" PRIu32, esp_get_free_heap_size());
@@ -3996,7 +4496,9 @@ void app_main(void)
                 ESP_LOGI(TAG, "Connecting to nearest saved access point from %zu credentials", count);
                 if (!wifiManager.connectToNearestSavedAccessPoint(credentials, count))
                 {
-                    ESP_LOGW(TAG, "Failed to connect to any saved access point");
+                    ESP_LOGW(TAG, "Failed to connect to any saved access point on boot, starting periodic reconnect timer");
+                    ledIndication.updateWifiStaStatus(WifiStaAppStatus::WIFI_STA_DISCONNECTED);
+                    wifiManager.startReconnectTimer();
                 }
                 free(credentials);
             }
@@ -4016,6 +4518,26 @@ void app_main(void)
     // wifiManager.connectToAccessPoint("FluctoHotspot", "12345678");
     // wifiManager.connectToAccessPoint("Meera_Niwas_Top_Floor", "8621843141");
     // wifiManager.connectToAccessPoint("IN1", "in@india");
+
+#ifdef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+    {
+        const esp_partition_t *runningPart = esp_ota_get_running_partition();
+        esp_ota_img_states_t otaState;
+        if (runningPart != NULL && esp_ota_get_state_partition(runningPart, &otaState) == ESP_OK &&
+            otaState == ESP_OTA_IMG_PENDING_VERIFY)
+        {
+            esp_err_t validErr = esp_ota_mark_app_valid_cancel_rollback();
+            if (validErr == ESP_OK)
+            {
+                ESP_LOGI(TAG, "OTA firmware verified after startup; rollback cancelled.");
+            }
+            else
+            {
+                ESP_LOGE(TAG, "Failed to mark OTA app valid: %s", esp_err_to_name(validErr));
+            }
+        }
+    }
+#endif
 
     SensorData *sensorData = NULL;
     uint8_t previousWaterLevel = 0;
@@ -4050,6 +4572,14 @@ void app_main(void)
         if (bits & ENTER_CONFIG_MODE_BIT)
         {
             ESP_LOGW(TAG, "ENTER_CONFIG_MODE_BIT received, processing configuration mode...");
+
+            if (peripheralManager.getCurrentMotorState() == ON)
+            {
+                uint64_t timestamp = 0;
+                wifiManager.getTimestampMillis(timestamp);
+                pumpController.turnWaterPumpOff(timestamp, PUMP_STOP_REASON_CONFIG_MODE);
+                vTaskDelay(pdMS_TO_TICKS(1000));
+            }
 
             ESP_LOGI(TAG, "Stopping services for configuration mode...");
 
@@ -4093,6 +4623,16 @@ void app_main(void)
             // pumpController.processPumpMonitoring(); // This is now handled by a timer
         }
 
+        // Periodically apply IST day/night auto-brightness (every 30 s, runs even if RF sensor is offline)
+        {
+            uint32_t nowMs = (uint32_t)(esp_timer_get_time() / 1000);
+            if (nowMs - lastAutoBrightnessCheckMs >= 30000U)
+            {
+                lastAutoBrightnessCheckMs = nowMs;
+                evaluateAutoDisplayBrightness(peripheralManager, false);
+            }
+        }
+
         // SAFETY: Free previous sensor data allocation before fetching new data
         // Add explicit NULL check to prevent double-free heap corruption
         if (sensorData != NULL)
@@ -4120,6 +4660,10 @@ void app_main(void)
                 uint64_t currentTimestamp = 0;
                 wifiManager.getTimestampMillis(currentTimestamp); // Get timestamp for events
 
+                // NOTE: handleWaterLevelChange uses RAW sensor data for zero-lag
+                // responsiveness. The Kalman+Median filtered_level (computed later
+                // in this loop) is used only for MQTT publishing and NVS persistence.
+                // See PumpController.cc processStallDetection() header for rationale.
                 pumpController.handleWaterLevelChange(sensorData->waterLevel, previousWaterLevel, currentTimestamp);
 
                 previousWaterLevel = sensorData->waterLevel;
@@ -4202,6 +4746,13 @@ void app_main(void)
                 lastDisplayUpdate = currentTime;
             }
 
+#if CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
+            static uint32_t filterLogCounter = 0;
+            if (++filterLogCounter % 10 == 0) {
+                ESP_LOGI(TAG, "Filter: Final=%d%%, T=%d°C, H=%d%%",
+                         filtered_level, sensorData->temperatureCelsius, sensorData->humidity);
+            }
+#else
             // Enhanced logging: Show raw → kalman → median → final every 10th reading
             static uint32_t filterLogCounter = 0;
             if (++filterLogCounter % 10 == 0) {
@@ -4226,6 +4777,7 @@ void app_main(void)
                          sensorData->temperatureCelsius, sensorData->humidity,
                          sensorData->sequenceNumber);
             }
+#endif
 
             // Debug log every reading (can be disabled in production)
             ESP_LOGD(TAG, "Filter: raw=%d%% → kalman=%d%% → median=%d%%",
@@ -4254,8 +4806,10 @@ void app_main(void)
                     if (ret != ESP_OK) {
                         ESP_LOGW(TAG, "Failed to persist filtered water level to NVS: %s", esp_err_to_name(ret));
                     } else {
+#if !CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
                         ESP_LOGI(TAG, "Persisted filtered water level %u%% to NVS (raw: %d%%, filtered: %d%%)", 
                                  filtered_wl_int, sensorData->waterLevel, filtered_level);
+#endif
                     }
                 }
             }

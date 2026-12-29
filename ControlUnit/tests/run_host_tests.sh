@@ -19,4 +19,19 @@ echo "=== Executing Submersible Control Unit Host Test Suite ==="
 ./test_critical_protection_suite
 
 rm -f test_critical_protection_suite
+
+echo "=== Compiling Host HTTP Schedule Config Test Suite ==="
+g++ -std=c++20 -Wall -Wextra -O2 -I../managed_components/espressif__cjson/cJSON test_schedule_config_http.cpp ../managed_components/espressif__cjson/cJSON/cJSON.c -o test_schedule_config_http
+
+echo "=== Executing Host HTTP Schedule Config Test Suite ==="
+./test_schedule_config_http
+rm -f test_schedule_config_http
+
+echo "=== Compiling Host Display & RGB Brightness Test Suite ==="
+g++ -std=c++20 -Wall -Wextra -O2 -I../main test_display_brightness.cpp -o test_display_brightness
+
+echo "=== Executing Host Display & RGB Brightness Test Suite ==="
+./test_display_brightness
+rm -f test_display_brightness
+
 echo "=== Submersible Host Unit Tests Completed Successfully ==="

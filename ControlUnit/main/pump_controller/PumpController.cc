@@ -1,19 +1,21 @@
 #include "PumpController.h"
 #include "esp_log.h"
+#include "utils/LogOpt.h"
 #include "esp_timer.h"
 #include <sys/time.h>
 #include <time.h>
 #include <cmath>
 #include <math.h>
 #include <climits>  // For ULONG_MAX
+#include <cstring>
 
 // Define TAG for logging, specific to this file
 #define TAG "PumpController"
 
-// Worker task configuration - stack sized for heavy logging operations
+// Worker task configuration - stack sized for heavy logging + SwitchingUnit UART IPC
 // This task handles deferred work from timer callbacks (FreeRTOS best practice)
-// Optimized: Peak used=1840B, HWM margin >1040B free
-#define PUMP_WORKER_TASK_STACK_SIZE 4096
+// Sized to 3072B (+768B over Monoblock's 2304B peak-968B baseline for SwitchingUnitManager calls)
+#define PUMP_WORKER_TASK_STACK_SIZE 3072
 #define PUMP_WORKER_TASK_PRIORITY 5
 
 // Static member initialization for lockout feature control
@@ -308,6 +310,21 @@ void PumpController::handleLockoutExpired()
 // New private method to handle the core logic of pump monitoring
 void PumpController::processStallDetection()
 {
+    /*
+     * DESIGN DECISION: Raw vs. Filtered sensor data
+     *
+     * This function reads raw (unfiltered) water level from SensorDataRepo.
+     * The Kalman+Median filter pipeline in main.cc produces `filtered_level`,
+     * but it is NOT used here. This is intentional:
+     *
+     * - Raw provides zero-lag responsiveness for safety-critical decisions.
+     * - The local EMA (alpha=0.3) provides adequate noise smoothing for
+     *   stall detection without the structural lag of the main filter.
+     * - The Δ=2% rise threshold compensates for ±1% raw sensor noise.
+     *
+     * If the control path is migrated to filtered_level in the future,
+     * the EMA and Δ threshold can be revisited.
+     */
     // CRITICAL: Stall detection ALWAYS runs regardless of lockout feature state
     // The lockout feature only controls whether a restart delay is enforced,
     // NOT whether stall detection monitors pump operation (safety-critical)
@@ -331,19 +348,24 @@ void PumpController::processStallDetection()
         // Update EMA first so both calibration measurement and stall detection use the latest EMA
         ema_water_level = (EMA_ALPHA * currentWaterLevel) + ((1 - EMA_ALPHA) * ema_water_level);
 
-        // ── CALIBRATION MODE: PRIMING TIME MEASUREMENT ──
-        // Priming period is ONLY calculated during calibration mode using median-filtered water level
-        if (isRecalibrationModeActive && !primingTimeRecorded && (currentWaterLevel >= pumpStartWaterLevel + 3 || ema_water_level >= pumpStartWaterLevel + 3.0f))
+        // ── PRIMING TIME MEASUREMENT (ALL MODES) ──
+        // Record the first ≥3% water level rise to measure actual priming duration for this cycle.
+        // Used to subtract priming time from SPPR calculation and, in calibration mode, stored to NVS.
+        if (!primingTimeRecorded && (currentWaterLevel >= pumpStartWaterLevel + 3 || ema_water_level >= pumpStartWaterLevel + 3.0f))
         {
             firstRiseTimestamp = esp_timer_get_time();
             primingTimeRecorded = true;
             float measuredPT = (float)(firstRiseTimestamp / 1000 - pumpStartTimeMs) / 1000.0f;
             uint32_t measuredPTMs = (uint32_t)(measuredPT * 1000.0f);
-            ESP_LOGW(TAG, "=== CALIBRATION MODE: PRIMING MEASUREMENT RECORDED ===");
+            ESP_LOGW(TAG, "=== PRIMING MEASUREMENT RECORDED ===");
             ESP_LOGW(TAG, "  Time to first ≥3%% rise: %.1f seconds (%" PRIu32 " ms)", measuredPT, measuredPTMs);
             ESP_LOGW(TAG, "  Start level: %d%%, Current level: %d%% (%s)",
                      pumpStartWaterLevel, currentWaterLevel, isFilteredData ? "Median Filtered" : "Raw");
-            ESP_LOGI(TAG, "  Priming period measured using median-filtered level. Will be stored to NVS upon pump shutdown.");
+            ESP_LOGI(TAG, "  Priming duration will be subtracted from SPPR calculation.");
+            if (isRecalibrationModeActive)
+            {
+                ESP_LOGI(TAG, "  Calibration mode: Priming period will also be stored to NVS upon pump shutdown.");
+            }
         }
 
         // ── STALL DETECTION & PRIMING PHASE (normal mode only) ──
@@ -418,8 +440,10 @@ void PumpController::processStallDetection()
             if (dynamicTimeout > 300)
                 dynamicTimeout = 300;
 
+#if !CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
             // Calculate dynamic stall threshold
             float stall_threshold = kf_x_hat + (kf_k * sqrtf(kf_P));
+#endif
 
             // Log every 10 seconds to avoid log spam
             static int64_t lastMonitoringLogTime = 0;
@@ -427,6 +451,10 @@ void PumpController::processStallDetection()
             
             if (currentTime - lastMonitoringLogTime >= 10)
             {
+#if CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
+                ESP_LOGI(TAG, "Pump Monitoring: Level=%d%%, EMA=%.1f%%, Elapsed=%llds, Timeout=%llds",
+                         currentWaterLevel, ema_water_level, timeElapsedSeconds, dynamicTimeout);
+#else
                 ESP_LOGI(TAG, "=== PUMP MONITORING STATUS ===");
                 ESP_LOGI(TAG, "  Water Level: %d%%", currentWaterLevel);
                 ESP_LOGI(TAG, "  EMA Water Level: %.2f%%", ema_water_level);
@@ -441,16 +469,19 @@ void PumpController::processStallDetection()
                 ESP_LOGI(TAG, "    Dynamic Timeout: %lld seconds", dynamicTimeout);
                 ESP_LOGI(TAG, "    Stall Threshold: %.2f s/%% (x_hat + k*sqrt(P))", stall_threshold);
                 ESP_LOGI(TAG, "    Time Until Timeout: %lld seconds", dynamicTimeout - timeElapsedSeconds);
+#endif
                 lastMonitoringLogTime = currentTime;
             }
 
             // Check if water level has increased (indicating pump is working)
             if (currentWaterLevel > lastWaterLevelForStallCheck)
             {
+#if !CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
                 int8_t levelIncrease = currentWaterLevel - lastWaterLevelForStallCheck;
                 ESP_LOGI(TAG, "Stall Detection: Water level INCREASED by %d%% (%d%% -> %d%%)",
                          levelIncrease, lastWaterLevelForStallCheck, currentWaterLevel);
                 ESP_LOGI(TAG, "  Resetting timeout timer - pump is working normally");
+#endif
                 lastWaterLevelForStallCheck = currentWaterLevel;
                 lastLevelChangeTimestamp = esp_timer_get_time();
             }
@@ -580,11 +611,13 @@ void PumpController::processStallDetection()
 
 void PumpController::turnWaterPumpOn(uint64_t currentTimestamp, PumpStartReason reason, bool lockoutWasCleared)
 {
+#if !CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
     ESP_LOGI(TAG, "=== TURN WATER PUMP ON CALLED ===");
     ESP_LOGI(TAG, "  Start Reason: %s", pumpStartReasonToString(reason));
     ESP_LOGI(TAG, "  Current Pump State: %s", periphManager.getCurrentMotorState() == OFF ? "OFF" : "ON");
     ESP_LOGI(TAG, "  Recalibration Mode: %s", isRecalibrationModeActive ? "ACTIVE" : "INACTIVE");
     ESP_LOGI(TAG, "  Lockout Cleared: %s", lockoutWasCleared ? "YES" : "NO");
+#endif
     
     // Check if an OTA update is actively running
     if (otaStatusCallback != nullptr && otaStatusCallback())
@@ -665,10 +698,7 @@ void PumpController::turnWaterPumpOn(uint64_t currentTimestamp, PumpStartReason 
                 if (isLockoutFeatureEnabled())
                 {
                     ESP_LOGI(TAG, "Starting lockout timer for cooldown duration: %u seconds", cooldown_sec);
-                    uint32_t old_duration = manualLockoutDurationMillis;
-                    manualLockoutDurationMillis = cooldown_sec * 1000;
-                    startManualLockoutTimer(currentTimestamp);
-                    manualLockoutDurationMillis = old_duration;
+                    startManualLockoutTimer(currentTimestamp, (uint32_t)cooldown_sec * 1000U);
                 }
             }
         }
@@ -747,9 +777,10 @@ void PumpController::turnWaterPumpOn(uint64_t currentTimestamp, PumpStartReason 
             protectedWindow = CONFIG_PUMP_MAX_PROTECTED_WINDOW_SEC;
         }
 
-        // Initialize per-cycle priming time tracker (both modes)
+        // Initialize per-cycle priming time tracker and EMA (both modes)
         primingTimeRecorded = false;
         firstRiseTimestamp = 0;
+        ema_water_level = (pumpStartWaterLevel == 0) ? 0.0f : (float)pumpStartWaterLevel;
 
         // DECOUPLED ARCHITECTURE: Initialize Kalman filter ALWAYS (independent of stall detection)
         // This provides SPPR context for both normal and calibration modes
@@ -896,10 +927,15 @@ void PumpController::turnWaterPumpOn(uint64_t currentTimestamp, PumpStartReason 
             }
         }
         
+#if CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
+        ESP_LOGI(TAG, "Pump ON: Reason=%s, Level=%d%%, Priming=%.0fs", 
+                 pumpStartReasonToString(reason), pumpStartWaterLevel, protectedWindow);
+#else
         ESP_LOGI(TAG, "=== WATER PUMP ON COMPLETE ===");
         ESP_LOGI(TAG, "  Pump successfully started");
         ESP_LOGI(TAG, "  Final State: ON");
         ESP_LOGI(TAG, "  Monitoring: ACTIVE");
+#endif
         
         // Clear the "start in progress" flag now that startup is complete
         portENTER_CRITICAL(&_pumpStartSpinlock);
@@ -1062,6 +1098,10 @@ void PumpController::turnWaterPumpOff(uint64_t currentTimestamp, PumpStopReason 
 
             int8_t waterLevelDelta = currentWaterLevel - pumpStartWaterLevel;
 
+#if CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
+            ESP_LOGI(TAG, "Pump OFF: Reason=%s, Level=%d%%, Duration=%.1fs, SPPR=%.2fs/%%", 
+                     pumpStopReasonToString(reason), currentWaterLevel, runDurationMs / 1000.0f, kf_x_hat);
+#else
             // Log pump cycle summary for SPPR calculation
             ESP_LOGI(TAG, "=== PUMP CYCLE SUMMARY ===");
             ESP_LOGI(TAG, "  Start Level: %d%%, Stop Level: %d%%, Delta: %d%%",
@@ -1071,17 +1111,37 @@ void PumpController::turnWaterPumpOff(uint64_t currentTimestamp, PumpStopReason 
             ESP_LOGI(TAG, "  Stop Reason: %s", pumpStopReasonToString(reason));
             ESP_LOGI(TAG, "  Recalibration Mode: %s", wasInRecalibrationMode ? "ACTIVE" : "INACTIVE");
             ESP_LOGI(TAG, "  Current SPPR Estimate: %.2fs/%% (Uncertainty: %.2f)", kf_x_hat, kf_P);
+#endif
 
             // Calculate SPPR (Seconds Per Percent Rise) from this pump run
-            // Only calculate if water level increased by at least 5%
-            const int8_t MIN_WATER_LEVEL_DELTA_FOR_SPPR = 5;
+            // Normal mode require >= 50% water level delta; calibration mode requires >= 5%
+            const int8_t MIN_WATER_LEVEL_DELTA_FOR_SPPR = wasInRecalibrationMode ? 5 : 50;
             float measuredSPPR = 0.0f;
             
             if (waterLevelDelta >= MIN_WATER_LEVEL_DELTA_FOR_SPPR)
             {
-                measuredSPPR = (float)(runDurationMs / 1000.0f) / (float)waterLevelDelta;
-                ESP_LOGI(TAG, "SPPR Calculation: RunDuration=%.1fs, WaterLevelDelta=%d%%, MeasuredSPPR=%.2fs/%%",
-                         runDurationMs / 1000.0f, waterLevelDelta, measuredSPPR);
+                // Subtract priming time from run duration to get actual filling time
+                float effectiveRunDurationMs = (float)runDurationMs;
+                float primingSubtractedMs = 0.0f;
+
+                if (firstRiseTimestamp > 0 && firstRiseTimestamp / 1000 > pumpStartTimeMs)
+                {
+                    // Use the actual measured priming duration from THIS cycle
+                    primingSubtractedMs = (float)(firstRiseTimestamp / 1000 - pumpStartTimeMs);
+                    effectiveRunDurationMs -= primingSubtractedMs;
+                    if (effectiveRunDurationMs < 0.0f) effectiveRunDurationMs = 0.0f;
+                    ESP_LOGI(TAG, "SPPR Calculation: Priming subtracted = %.1fs (measured this cycle)",
+                             primingSubtractedMs / 1000.0f);
+                }
+                else
+                {
+                    ESP_LOGW(TAG, "SPPR Calculation: No priming measurement this cycle (firstRiseTimestamp=0). Using full run duration.");
+                }
+
+                measuredSPPR = (effectiveRunDurationMs / 1000.0f) / (float)waterLevelDelta;
+                ESP_LOGI(TAG, "SPPR Calculation: TotalRun=%.1fs, PrimingSubtracted=%.1fs, EffectiveRun=%.1fs, Delta=%d%%, MeasuredSPPR=%.2fs/%%",
+                         runDurationMs / 1000.0f, primingSubtractedMs / 1000.0f,
+                         effectiveRunDurationMs / 1000.0f, waterLevelDelta, measuredSPPR);
 
                 // Check for unusually high SPPR values
                 if (measuredSPPR > 100.0f)
@@ -1624,8 +1684,9 @@ void PumpController::updateManualLockoutDuration(uint32_t duration_ms)
 }
 
 // Helper function implementations
-void PumpController::startManualLockoutTimer(uint64_t currentTimestamp)
+void PumpController::startManualLockoutTimer(uint64_t currentTimestamp, uint32_t overrideDurationMs)
 {
+    const uint32_t durationMs = (overrideDurationMs > 0) ? overrideDurationMs : manualLockoutDurationMillis;
     ESP_LOGI(TAG, "=== STARTING LOCKOUT TIMER ===");
     
     // Get current water level for context
@@ -1639,13 +1700,13 @@ void PumpController::startManualLockoutTimer(uint64_t currentTimestamp)
     
     ESP_LOGI(TAG, "  Current Water Level: %d%%", currentWaterLevel);
     ESP_LOGI(TAG, "  Lockout Duration: %lu ms (%.1f minutes)", 
-             manualLockoutDurationMillis, manualLockoutDurationMillis / 60000.0f);
+             durationMs, durationMs / 60000.0f);
     
     stopManualLockoutTimer(); // Ensure no old timer is running
 
     manualLockoutTimer = xTimerCreate(
         "manualLockoutTimer",
-        pdMS_TO_TICKS(manualLockoutDurationMillis),
+        pdMS_TO_TICKS(durationMs),
         pdFALSE, // One-shot timer
         this,
         manualLockoutTimerCallback);
@@ -1660,7 +1721,7 @@ void PumpController::startManualLockoutTimer(uint64_t currentTimestamp)
             updateLockoutNVSStatus(true, currentTimestamp);
 
             // Format end time for logging
-            time_t endTime = (currentTimestamp + manualLockoutDurationMillis) / 1000;
+            time_t endTime = (currentTimestamp + durationMs) / 1000;
             struct tm endTimeInfo;
             localtime_r(&endTime, &endTimeInfo);
             char endTimeStr[32];
@@ -1668,7 +1729,7 @@ void PumpController::startManualLockoutTimer(uint64_t currentTimestamp)
 
             ESP_LOGI(TAG, "  Timer Started: SUCCESS");
             ESP_LOGI(TAG, "  Expires At: %s (timestamp: %llu)", 
-                     endTimeStr, currentTimestamp + manualLockoutDurationMillis);
+                     endTimeStr, currentTimestamp + durationMs);
             ESP_LOGI(TAG, "  During lockout: Pump will NOT auto-start");
             ESP_LOGI(TAG, "  After lockout: Pump can auto-start if water level is low");
             ESP_LOGI(TAG, "=== LOCKOUT TIMER ACTIVE ===");
@@ -1847,7 +1908,7 @@ void PumpController::syncPumpOnState(uint64_t currentTimestamp, PumpStartReason 
     {
         monitoringState = MONITORING;
         ema_water_level = pumpStartWaterLevel;
-        ESP_LOGI(TAG, "Sync: Pump starting in MONITORING mode (level=%d%%).", pumpStartWaterLevel);
+        ESP_LOGW(TAG, "Sync: Pump starting directly in MONITORING phase (no NVS priming period)");
     }
 
     // Initialize Kalman filter state

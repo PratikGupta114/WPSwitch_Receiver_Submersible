@@ -16,7 +16,8 @@ LedIndication::LedIndication() : led_task_handle(NULL),
                                  current_pump_status(PumpAppStatus::PUMP_AUTO_MODE_OK),
                                  current_data_reception_status(DataReceptionAppStatus::DATA_RECEPTION_OK),
                                  blink_counter(0),
-                                 http_event_blink_count(0)
+                                 http_event_blink_count(0),
+                                 global_brightness(LED_DEFAULT_BRIGHTNESS_RAW)
 {
     // Comment out constructor logs to reduce UART traffic
     // ESP_LOGI(TAG, "LedIndication constructor START.");
@@ -120,10 +121,11 @@ void LedIndication::set_pixel_color_internal(LedIndex led_idx, RgbColor color)
     uint16_t index = static_cast<uint16_t>(led_idx);
     if (ws2812_strip != nullptr && index < NUM_LEDS)
     {
-        // Apply global brightness scaling
-        uint8_t r = (uint8_t)(color.r * (LED_BRIGHTNESS_PERCENT / 100.0f));
-        uint8_t g = (uint8_t)(color.g * (LED_BRIGHTNESS_PERCENT / 100.0f));
-        uint8_t b = (uint8_t)(color.b * (LED_BRIGHTNESS_PERCENT / 100.0f));
+        // Apply runtime global brightness scaling (0 -> off, 255 -> 100%)
+        uint8_t brightness = this->global_brightness;
+        uint8_t r = scaleRgbChannel(color.r, brightness);
+        uint8_t g = scaleRgbChannel(color.g, brightness);
+        uint8_t b = scaleRgbChannel(color.b, brightness);
 
         ws2812_strip->setPixel(index, r, g, b);
     }
@@ -235,6 +237,19 @@ void LedIndication::clearIndications()
     {
         ESP_LOGE(TAG, "Failed to take mutex for clearIndications()");
     }
+}
+
+void LedIndication::setBrightness(uint8_t brightness)
+{
+    this->global_brightness = brightness;
+    ESP_LOGI(TAG, "RGB LED brightness set to %u/255 (~%u%%)",
+             brightness,
+             static_cast<unsigned int>((static_cast<uint16_t>(brightness) * 100U + 127U) / 255U));
+}
+
+uint8_t LedIndication::getBrightness() const
+{
+    return this->global_brightness;
 }
 
 // --- LED Task ---

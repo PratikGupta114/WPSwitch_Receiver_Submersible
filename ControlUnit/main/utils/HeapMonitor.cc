@@ -6,6 +6,7 @@
  */
 
 #include "HeapMonitor.h"
+#include "LogOpt.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
@@ -76,7 +77,7 @@ void logHeapStatus()
     size_t minFreeHeap = esp_get_minimum_free_heap_size();
     size_t largestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT);
     
-    ESP_LOGI(TAG, "Heap: free=%u, min_free=%u, largest_block=%u bytes",
+    ESP_LOGI(TAG, LOG_MSG("Heap: free=%u min=%u max_blk=%uB", "Heap: free=%u, min_free=%u, largest_block=%u bytes"),
              (unsigned int)freeHeap, 
              (unsigned int)minFreeHeap, 
              (unsigned int)largestBlock);
@@ -116,6 +117,9 @@ void logTaskStackWatermarks()
 {
     // Get list of all tasks
     UBaseType_t taskCount = uxTaskGetNumberOfTasks();
+    if (taskCount == 0) {
+        return;
+    }
     TaskStatus_t *taskStatusArray = (TaskStatus_t *)malloc(taskCount * sizeof(TaskStatus_t));
     
     if (taskStatusArray == NULL) {
@@ -140,20 +144,32 @@ void logTaskStackWatermarks()
         // WARNING: < 1000 bytes (concerning)
         // INFO: >= 1000 bytes (healthy)
         if (freeStackBytes < 600) {
-            ESP_LOGE(TAG, "  %-20s: HWM=%4u words (%5u bytes free) - CRITICAL LOW STACK!",
+            ESP_LOGE(TAG, LOG_MSG("  %-16s: %uB free (CRITICAL)", "  %-20s: HWM=%4u words (%5u bytes free) - CRITICAL LOW STACK!"),
                      task->pcTaskName,
+#if CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
+                     (unsigned int)freeStackBytes
+#else
                      (unsigned int)highWaterMark,
-                     (unsigned int)freeStackBytes);
+                     (unsigned int)freeStackBytes
+#endif
+                     );
         } else if (freeStackBytes < 1000) {
-            ESP_LOGW(TAG, "  %-20s: HWM=%4u words (%5u bytes free) - Low stack margin",
+            ESP_LOGW(TAG, LOG_MSG("  %-16s: %uB free (LOW)", "  %-20s: HWM=%4u words (%5u bytes free) - Low stack margin"),
                      task->pcTaskName,
+#if CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
+                     (unsigned int)freeStackBytes
+#else
                      (unsigned int)highWaterMark,
-                     (unsigned int)freeStackBytes);
+                     (unsigned int)freeStackBytes
+#endif
+                     );
         } else {
+#if !CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
             ESP_LOGI(TAG, "  %-20s: HWM=%4u words (%5u bytes free)",
                      task->pcTaskName,
                      (unsigned int)highWaterMark,
                      (unsigned int)freeStackBytes);
+#endif
         }
     }
     
@@ -182,7 +198,7 @@ void logTaskStackWatermarkWithUtilization(TaskHandle_t taskHandle, const char* t
     
     UBaseType_t highWaterMark = uxTaskGetStackHighWaterMark(taskHandle);
     uint32_t freeStackBytes = highWaterMark * sizeof(StackType_t);
-    uint32_t usedStackBytes = totalStackBytes - freeStackBytes;
+    uint32_t usedStackBytes = (totalStackBytes > freeStackBytes) ? (totalStackBytes - freeStackBytes) : 0;
     uint32_t utilizationPercent = (totalStackBytes > 0) ? (usedStackBytes * 100) / totalStackBytes : 0;
     
     ESP_LOGI(TAG, "  %-20s: used=%5u/%5u bytes (%u%% utilization)",

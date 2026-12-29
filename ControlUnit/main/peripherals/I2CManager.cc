@@ -1,5 +1,6 @@
 #include "I2CManager.h"
 #include "esp_log.h"
+#include <cstring>
 
 #define TAG "I2CManager"
 
@@ -11,6 +12,7 @@ I2CManager::I2CManager()
     this->i2cInitialized = false;
     this->bus_handle = NULL;
     this->dev_handle = NULL;
+    this->i2cMutex = xSemaphoreCreateMutex();
 }
 
 esp_err_t I2CManager::init()
@@ -76,9 +78,19 @@ bool I2CManager::isRTCConnected()
     if (!this->i2cInitialized || !this->dev_handle)
         return false;
 
+    if (this->i2cMutex != NULL && xSemaphoreTake(this->i2cMutex, pdMS_TO_TICKS(100)) != pdTRUE)
+        return false;
+
     uint8_t dummy;
     esp_err_t ret = i2c_master_receive(this->dev_handle, &dummy, 1, 20);
+    if (this->i2cMutex != NULL)
+        xSemaphoreGive(this->i2cMutex);
     return (ret == ESP_OK);
+}
+
+bool I2CManager::isValidBcd(uint8_t val)
+{
+    return ((val & 0x0FU) <= 9U) && (((val >> 4) & 0x0FU) <= 9U);
 }
 
 uint8_t I2CManager::bcd2bin(uint8_t val)
@@ -99,20 +111,60 @@ bool I2CManager::readTime(struct tm &timeinfo)
     uint8_t write_buffer[1] = {0x00}; // DS1307 register pointer
     uint8_t read_buffer[7] = {0};
 
+    if (this->i2cMutex != NULL && xSemaphoreTake(this->i2cMutex, pdMS_TO_TICKS(200)) != pdTRUE)
+    {
+        ESP_LOGW(TAG, "Timed out acquiring I2C mutex in readTime");
+        return false;
+    }
+
     esp_err_t ret = i2c_master_transmit_receive(this->dev_handle, write_buffer, 1, read_buffer, 7, 50);
+    if (this->i2cMutex != NULL)
+        xSemaphoreGive(this->i2cMutex);
+
     if (ret != ESP_OK)
     {
         ESP_LOGE(TAG, "Failed to read RTC registers: %s", esp_err_to_name(ret));
         return false;
     }
 
-    timeinfo.tm_sec = bcd2bin(read_buffer[0] & 0x7F);
-    timeinfo.tm_min = bcd2bin(read_buffer[1]);
-    timeinfo.tm_hour = bcd2bin(read_buffer[2] & 0x3F); // 24-hour mode assumed
-    timeinfo.tm_mday = bcd2bin(read_buffer[4]);
-    timeinfo.tm_mon = bcd2bin(read_buffer[5]) - 1;     // tm_mon is 0-based
-    timeinfo.tm_year = bcd2bin(read_buffer[6]) + 100;  // Years since 1900, DS1307 stores 0-99 (2000-2099)
-    timeinfo.tm_wday = bcd2bin(read_buffer[3]);
+    uint8_t rawSec = read_buffer[0] & 0x7F;
+    uint8_t rawMin = read_buffer[1];
+    uint8_t rawHour = read_buffer[2] & 0x3F; // 24-hour mode assumed
+    uint8_t rawWday = read_buffer[3];
+    uint8_t rawMday = read_buffer[4];
+    uint8_t rawMon = read_buffer[5];
+    uint8_t rawYear = read_buffer[6];
+
+    if (!isValidBcd(rawSec) || !isValidBcd(rawMin) || !isValidBcd(rawHour) ||
+        !isValidBcd(rawWday) || !isValidBcd(rawMday) || !isValidBcd(rawMon) || !isValidBcd(rawYear))
+    {
+        ESP_LOGW(TAG, "DS1307 returned invalid BCD bytes");
+        return false;
+    }
+
+    int sec = bcd2bin(rawSec);
+    int min = bcd2bin(rawMin);
+    int hour = bcd2bin(rawHour);
+    int wday = bcd2bin(rawWday);
+    int mday = bcd2bin(rawMday);
+    int mon = bcd2bin(rawMon);
+    int year = bcd2bin(rawYear);
+
+    if (sec > 59 || min > 59 || hour > 23 || mday < 1 || mday > 31 || mon < 1 || mon > 12 || year > 99)
+    {
+        ESP_LOGW(TAG, "DS1307 returned out-of-range time fields (%02d-%02d-%02d %02d:%02d:%02d)",
+                 year, mon, mday, hour, min, sec);
+        return false;
+    }
+
+    memset(&timeinfo, 0, sizeof(struct tm));
+    timeinfo.tm_sec = sec;
+    timeinfo.tm_min = min;
+    timeinfo.tm_hour = hour;
+    timeinfo.tm_mday = mday;
+    timeinfo.tm_mon = mon - 1;     // tm_mon is 0-based
+    timeinfo.tm_year = year + 100; // Years since 1900, DS1307 stores 0-99 (2000-2099)
+    timeinfo.tm_wday = (wday <= 6) ? wday : (wday % 7);
     timeinfo.tm_isdst = 0;
 
     return true;
@@ -123,17 +175,38 @@ bool I2CManager::setTime(const struct tm &timeinfo)
     if (!this->i2cInitialized || !this->dev_handle)
         return false;
 
+    int yearSince2000 = (timeinfo.tm_year + 1900) - 2000;
+    if (timeinfo.tm_sec < 0 || timeinfo.tm_sec > 59 ||
+        timeinfo.tm_min < 0 || timeinfo.tm_min > 59 ||
+        timeinfo.tm_hour < 0 || timeinfo.tm_hour > 23 ||
+        timeinfo.tm_mday < 1 || timeinfo.tm_mday > 31 ||
+        timeinfo.tm_mon < 0 || timeinfo.tm_mon > 11 ||
+        yearSince2000 < 0 || yearSince2000 > 99)
+    {
+        ESP_LOGE(TAG, "Refusing to write out-of-range time to DS1307");
+        return false;
+    }
+
     uint8_t buffer[8];
     buffer[0] = 0x00; // register address pointer
-    buffer[1] = bin2bcd(timeinfo.tm_sec);
-    buffer[2] = bin2bcd(timeinfo.tm_min);
-    buffer[3] = bin2bcd(timeinfo.tm_hour);
-    buffer[4] = bin2bcd(timeinfo.tm_wday);
-    buffer[5] = bin2bcd(timeinfo.tm_mday);
-    buffer[6] = bin2bcd(timeinfo.tm_mon + 1);
-    buffer[7] = bin2bcd((timeinfo.tm_year + 1900) % 100);
+    buffer[1] = bin2bcd((uint8_t)timeinfo.tm_sec);
+    buffer[2] = bin2bcd((uint8_t)timeinfo.tm_min);
+    buffer[3] = bin2bcd((uint8_t)timeinfo.tm_hour);
+    buffer[4] = bin2bcd((uint8_t)((timeinfo.tm_wday >= 0 && timeinfo.tm_wday <= 6) ? timeinfo.tm_wday : 0));
+    buffer[5] = bin2bcd((uint8_t)timeinfo.tm_mday);
+    buffer[6] = bin2bcd((uint8_t)(timeinfo.tm_mon + 1));
+    buffer[7] = bin2bcd((uint8_t)yearSince2000);
+
+    if (this->i2cMutex != NULL && xSemaphoreTake(this->i2cMutex, pdMS_TO_TICKS(200)) != pdTRUE)
+    {
+        ESP_LOGW(TAG, "Timed out acquiring I2C mutex in setTime");
+        return false;
+    }
 
     esp_err_t ret = i2c_master_transmit(this->dev_handle, buffer, sizeof(buffer), 50);
+    if (this->i2cMutex != NULL)
+        xSemaphoreGive(this->i2cMutex);
+
     if (ret != ESP_OK)
     {
         ESP_LOGE(TAG, "Failed to write RTC registers: %s", esp_err_to_name(ret));

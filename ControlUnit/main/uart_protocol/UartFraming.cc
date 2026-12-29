@@ -79,7 +79,7 @@ esp_err_t uart_framing_encode(const uint8_t *input, size_t input_len,
 
     // Calculate CRC32 of input data
     uint32_t crc = uart_framing_crc32(input, input_len);
-    ESP_LOGD(TAG, "encode: CRC32 calculated: 0x%08X", crc);
+    ESP_LOGD(TAG, "encode: CRC32 calculated: 0x%08X", (unsigned int)crc);
 
     // Create temporary buffer with data + CRC32
     uint8_t temp_buffer[MAX_PACKET_SIZE];

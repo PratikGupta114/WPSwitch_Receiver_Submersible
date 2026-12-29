@@ -4,6 +4,7 @@
 #include "string.h"
 #include "nvsManager.h"
 #include "esp_log.h"
+#include "utils/LogOpt.h"
 #include "nvs_flash.h"
 #include "cJSON.h"
 #include "esp_err.h"
@@ -128,26 +129,51 @@ bool NVSManager::addCredential(WiFiCredentials &credential)
     if (count >= MAX_CREDENTIAL_COUNT)
     {
         ESP_LOGE(TAG, "Exceeded max credentials limit ! cannot store more than %d credentials ", MAX_CREDENTIAL_COUNT);
+        nvs_close(handle);
+        return false;
+    }
+
+    size_t ssidLen = strnlen(credential.ssid, MAX_SSID_LEN);
+    size_t passLen = strnlen(credential.password, MAX_PASSWORD_LEN);
+    if (ssidLen == 0 || ssidLen >= MAX_SSID_LEN || passLen >= MAX_PASSWORD_LEN)
+    {
+        ESP_LOGE(TAG, "Invalid credential field lengths (ssidLen=%zu, passLen=%zu)", ssidLen, passLen);
+        nvs_close(handle);
         return false;
     }
 
     // get the credentials data as blob inside a dynamically allocated array
-    WiFiCredentials *credentialsArray = (WiFiCredentials *)malloc(sizeof(WiFiCredentials) * (count + 1));
-
-    size_t requiredSize = count * sizeof(WiFiCredentials);
-    result = nvs_get_blob(handle, CREDENTIALS_KEY, credentialsArray, &requiredSize);
-
-    if (result == ESP_ERR_NVS_NOT_FOUND)
-        ESP_LOGE(TAG, "Credentials key does not exist hence using an empty array as initial value ");
-    else if (result != ESP_OK)
+    WiFiCredentials *credentialsArray = (WiFiCredentials *)calloc(count + 1, sizeof(WiFiCredentials));
+    if (credentialsArray == NULL)
     {
-        ESP_LOGE(TAG, "Failed to read credentials from nvs : %s", esp_err_to_name(result));
-        free(credentialsArray);
+        ESP_LOGE(TAG, "Failed to allocate credentials array");
+        nvs_close(handle);
         return false;
     }
 
-    memcpy(credentialsArray[count].ssid, credential.ssid, (strlen(credential.ssid) + 1));
-    memcpy(credentialsArray[count].password, credential.password, (strlen(credential.password) + 1));
+    size_t requiredSize = count * sizeof(WiFiCredentials);
+    if (count > 0)
+    {
+        size_t actualSize = requiredSize;
+        result = nvs_get_blob(handle, CREDENTIALS_KEY, credentialsArray, &actualSize);
+
+        if (result == ESP_ERR_NVS_NOT_FOUND)
+        {
+            ESP_LOGW(TAG, "Credentials key does not exist; resetting count to 0");
+            count = 0;
+        }
+        else if (result != ESP_OK || actualSize != requiredSize)
+        {
+            ESP_LOGE(TAG, "Failed to read credentials from nvs : %s (size=%zu expected=%zu)",
+                     esp_err_to_name(result), actualSize, requiredSize);
+            free(credentialsArray);
+            nvs_close(handle);
+            return false;
+        }
+    }
+
+    strlcpy(credentialsArray[count].ssid, credential.ssid, MAX_SSID_LEN);
+    strlcpy(credentialsArray[count].password, credential.password, MAX_PASSWORD_LEN);
 
     count++;
     result = nvs_set_u8(handle, CREDENTIALS_COUNT_KEY, count);
@@ -156,6 +182,7 @@ bool NVSManager::addCredential(WiFiCredentials &credential)
     {
         ESP_LOGE(TAG, "Failed update count value in nvs : %s", esp_err_to_name(result));
         free(credentialsArray);
+        nvs_close(handle);
         return false;
     }
 
@@ -166,6 +193,7 @@ bool NVSManager::addCredential(WiFiCredentials &credential)
     if (result != ESP_OK)
     {
         ESP_LOGE(TAG, "Failed update credentials in nvs : %s", esp_err_to_name(result));
+        nvs_close(handle);
         return false;
     }
 
@@ -174,6 +202,7 @@ bool NVSManager::addCredential(WiFiCredentials &credential)
     if (result != ESP_OK)
     {
         ESP_LOGE(TAG, "Failed commit changes in the credentials list in nvs : %s", esp_err_to_name(result));
+        nvs_close(handle);
         return false;
     }
 
@@ -230,13 +259,23 @@ bool NVSManager::deleteCredentialWithSSID(string ssid)
     credentialsList.erase(indexIterator);
     count--;
 
-    WiFiCredentials *updatedCredentials = (WiFiCredentials *)malloc(count * (sizeof(WiFiCredentials)));
+    WiFiCredentials *updatedCredentials = NULL;
+    if (count > 0)
+    {
+        updatedCredentials = (WiFiCredentials *)calloc(count, sizeof(WiFiCredentials));
+        if (updatedCredentials == NULL)
+        {
+            ESP_LOGE(TAG, "Failed to allocate updated credentials buffer");
+            free(credentials);
+            return false;
+        }
+    }
     list<WiFiCredentials>::iterator i;
     int j;
     for (i = credentialsList.begin(), j = 0; i != credentialsList.end(); i++, j++)
     {
-        memcpy(updatedCredentials[j].ssid, (*i).ssid, strlen((*i).ssid) + 1);
-        memcpy(updatedCredentials[j].password, (*i).password, strlen((*i).password) + 1);
+        strlcpy(updatedCredentials[j].ssid, (*i).ssid, MAX_SSID_LEN);
+        strlcpy(updatedCredentials[j].password, (*i).password, MAX_PASSWORD_LEN);
     }
     if (!credentialsList.empty())
         credentialsList.clear();
@@ -250,6 +289,7 @@ bool NVSManager::deleteCredentialWithSSID(string ssid)
     if (result != ESP_OK)
     {
         ESP_LOGE(TAG, "Failed to open nvs flash : %s", esp_err_to_name(result));
+        free(updatedCredentials);
         return false;
     }
 
@@ -260,16 +300,26 @@ bool NVSManager::deleteCredentialWithSSID(string ssid)
     {
         ESP_LOGE(TAG, "Failed update count value in nvs : %s", esp_err_to_name(result));
         free(updatedCredentials);
+        nvs_close(handle);
         return false;
     }
 
     size_t byteSize = count * sizeof(WiFiCredentials);
-    result = nvs_set_blob(handle, CREDENTIALS_KEY, updatedCredentials, byteSize);
+    if (count > 0)
+    {
+        result = nvs_set_blob(handle, CREDENTIALS_KEY, updatedCredentials, byteSize);
+    }
+    else
+    {
+        result = nvs_erase_key(handle, CREDENTIALS_KEY);
+        if (result == ESP_ERR_NVS_NOT_FOUND) result = ESP_OK;
+    }
     free(updatedCredentials);
 
     if (result != ESP_OK)
     {
         ESP_LOGE(TAG, "Failed update credentials in nvs : %s", esp_err_to_name(result));
+        nvs_close(handle);
         return false;
     }
 
@@ -278,6 +328,7 @@ bool NVSManager::deleteCredentialWithSSID(string ssid)
     if (result != ESP_OK)
     {
         ESP_LOGE(TAG, "Failed commit changes in the credentials list in nvs : %s", esp_err_to_name(result));
+        nvs_close(handle);
         return false;
     }
 
@@ -312,33 +363,61 @@ bool NVSManager::getSavedCredentials(WiFiCredentials *&credentials, size_t &coun
     {
         ESP_LOGE(TAG, "Credentials count key does not exist hence using initial value of 0 :");
         credentials = NULL;
+        count = 0;
+        nvs_close(handle);
         return false;
     }
     else if (result != ESP_OK)
     {
         ESP_LOGI(TAG, "Failed to read credentials count from nvs : %s", esp_err_to_name(result));
         credentials = NULL;
+        count = 0;
+        nvs_close(handle);
         return false;
     }
 
+    if (c == 0 || c > MAX_CREDENTIAL_COUNT)
+    {
+        credentials = NULL;
+        count = 0;
+        nvs_close(handle);
+        return (c == 0);
+    }
+
     // get the credentials data as blob inside a dynamically allocated array
-    credentials = (WiFiCredentials *)malloc(sizeof(WiFiCredentials) * (c));
+    credentials = (WiFiCredentials *)calloc(c, sizeof(WiFiCredentials));
+    if (credentials == NULL)
+    {
+        count = 0;
+        nvs_close(handle);
+        return false;
+    }
 
     size_t requiredSize = c * sizeof(WiFiCredentials);
-    result = nvs_get_blob(handle, CREDENTIALS_KEY, credentials, &requiredSize);
+    size_t actualSize = requiredSize;
+    result = nvs_get_blob(handle, CREDENTIALS_KEY, credentials, &actualSize);
 
-    if (result != ESP_OK)
+    if (result != ESP_OK || actualSize != requiredSize)
     {
         free(credentials);
         count = 0;
         credentials = NULL;
+        nvs_close(handle);
         if (result == ESP_ERR_NVS_NOT_FOUND)
         {
             ESP_LOGE(TAG, "Credentials key does not exist hence using an empty array as initial value ");
             return true;
         }
-        ESP_LOGE(TAG, "Failed to read credentials from nvs : %s", esp_err_to_name(result));
+        ESP_LOGE(TAG, "Failed to read credentials from nvs : %s (size=%zu expected=%zu)",
+                 esp_err_to_name(result), actualSize, requiredSize);
         return false;
+    }
+
+    // Ensure NUL-termination even on corrupted NVS blobs
+    for (uint8_t idx = 0; idx < c; idx++)
+    {
+        credentials[idx].ssid[MAX_SSID_LEN - 1] = '\0';
+        credentials[idx].password[MAX_PASSWORD_LEN - 1] = '\0';
     }
 
     nvs_close(handle);
@@ -372,12 +451,14 @@ bool NVSManager::getCredentialsCount(size_t &count)
     {
         ESP_LOGE(TAG, "Credentials count key does not exist hence using initial value of 0 :");
         count = 0;
+        nvs_close(handle);
         return true;
     }
     else if (result != ESP_OK)
     {
         ESP_LOGI(TAG, "Failed to read credentials count from nvs : %s", esp_err_to_name(result));
         count = 0;
+        nvs_close(handle);
         return false;
     }
 
@@ -452,21 +533,33 @@ void NVSManager::printCredentials()
         return;
     }
 
-    int bfpl = 0;
-    char *printBuffer = (char *)malloc(700 * sizeof(char));
-
-    bfpl += sprintf(printBuffer + bfpl, "Total Credentials : %d", count);
-    bfpl += sprintf(printBuffer + bfpl, "\n-----------------------------------");
-    bfpl += sprintf(printBuffer + bfpl, "\nSSID \t\t| PASSWORD \t\t");
-
-    for (int i = 0; i < count; i++)
+    const size_t printBufSize = 700;
+    char *printBuffer = (char *)malloc(printBufSize);
+    if (printBuffer == NULL)
     {
-        bfpl += sprintf(printBuffer + bfpl, "\n%s \t| %s \t", credentialsArray[i].ssid, credentialsArray[i].password);
+        free(credentialsArray);
+        return;
     }
 
-    bfpl += sprintf(printBuffer + bfpl, "\n-----------------------------------\n");
+    size_t bfpl = 0;
+    int written = snprintf(printBuffer + bfpl, printBufSize - bfpl,
+                           "Total Credentials : %zu\n-----------------------------------\nSSID\n", count);
+    if (written > 0 && (size_t)written < printBufSize - bfpl) bfpl += (size_t)written;
 
-    ESP_LOGW(TAG, "%.*s", bfpl, printBuffer);
+    for (size_t i = 0; i < count && bfpl + 1 < printBufSize; i++)
+    {
+        written = snprintf(printBuffer + bfpl, printBufSize - bfpl, "%s\n", credentialsArray[i].ssid);
+        if (written > 0 && (size_t)written < printBufSize - bfpl) bfpl += (size_t)written;
+        else break;
+    }
+
+    if (bfpl + 1 < printBufSize)
+    {
+        written = snprintf(printBuffer + bfpl, printBufSize - bfpl, "-----------------------------------\n");
+        if (written > 0 && (size_t)written < printBufSize - bfpl) bfpl += (size_t)written;
+    }
+
+    ESP_LOGW(TAG, "%.*s", (int)bfpl, printBuffer);
     free(printBuffer);
     free(credentialsArray);
 }
@@ -488,16 +581,18 @@ bool NVSManager::clearCredentials()
     }
 
     result = nvs_erase_key(handle, CREDENTIALS_COUNT_KEY);
-    if (result != ESP_OK)
+    if (result != ESP_OK && result != ESP_ERR_NVS_NOT_FOUND)
     {
         ESP_LOGE(TAG, "Failed to delete credentials count : %s", esp_err_to_name(result));
+        nvs_close(handle);
         return false;
     }
 
     result = nvs_erase_key(handle, CREDENTIALS_KEY);
-    if (result != ESP_OK)
+    if (result != ESP_OK && result != ESP_ERR_NVS_NOT_FOUND)
     {
         ESP_LOGE(TAG, "Failed to delete credentials : %s", esp_err_to_name(result));
+        nvs_close(handle);
         return false;
     }
 
@@ -505,6 +600,7 @@ bool NVSManager::clearCredentials()
     if (result != ESP_OK)
     {
         ESP_LOGE(TAG, "Failed to commit NVS Flash after clearing credentials : %s", esp_err_to_name(result));
+        nvs_close(handle);
         return false;
     }
 
@@ -546,7 +642,8 @@ bool NVSManager::getSavedCredentialsInJson(char *&jsonResultStringHolder)
     jsonResultStringHolder = cJSON_PrintUnformatted(root);
 
     cJSON_Delete(root);
-    return true;
+    free(credentials);
+    return (jsonResultStringHolder != NULL);
 }
 
 esp_err_t NVSManager::setuint8(const char *namespaceName, const char *keyName, uint8_t num)
@@ -1423,7 +1520,9 @@ esp_err_t NVSManager::writeUint8(const char *key, uint8_t value)
         return result;
     }
 
+#if !CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
     ESP_LOGW(TAG, "Wrote uint8 key '%s' = %u to NVS", key, value);
+#endif
     return ESP_OK;
 }
 

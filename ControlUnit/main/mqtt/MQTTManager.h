@@ -27,7 +27,9 @@
 
 #include <functional>
 #include "freertos/FreeRTOS.h"
+#include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 #include "esp_err.h"
 #include "mqtt_client.h"
 #include "mqtt5_client.h"
@@ -179,6 +181,8 @@ class MQTT5Manager
 private:
     bool connectedToBroker = false;
     EventGroupHandle_t mqttEventGroupHandle = NULL;
+    SemaphoreHandle_t publishMutex = NULL;
+    char ownDeviceID[32] = {0};
 
     esp_mqtt_client_handle_t mqtt5ClientHandle = NULL;
 

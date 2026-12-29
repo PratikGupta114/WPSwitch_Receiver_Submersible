@@ -10,6 +10,7 @@
 #include "ws2812/WS2812.h" // Include for your custom WS2812 driver
 
 #include "../peripherals/PeripheralManager.h" // For NEOPIXEL_DATA_OUTPUT_PIN and NUM_LEDS
+#include "../peripherals/DisplayBrightness.h"
 
 // Define for RMT resolution (e.g., 10MHz) - REMOVED, WS2812 handles RMT config
 // #define LED_STRIP_RMT_RES_HZ (10 * 1000 * 1000)
@@ -19,7 +20,7 @@
 
 // Global LED brightness control (0-100%)
 #define LED_BRIGHTNESS_PERCENT 10
-#define LED_TASK_STACK_SIZE 1984  // Optimized: Peak used=952B, HWM margin >1032B free
+#define LED_TASK_STACK_SIZE 2048  // Optimized: Peak used=928B, HWM margin ~1120B free (>50% safety margin)
 #define LED_TASK_PRIORITY 5
 
 // Structure to represent RGB color (compatible with pixel_t from WS2812.h)
@@ -141,6 +142,8 @@ public:
     void updateDataReceptionStatus(DataReceptionAppStatus status);
     void triggerHttpEventIndication();
     void clearIndications();
+    void setBrightness(uint8_t brightness);
+    uint8_t getBrightness() const;
 
 private:
     static const char *TAG; // For logging
@@ -159,6 +162,7 @@ private:
     DataReceptionAppStatus current_data_reception_status;
     uint32_t blink_counter;         // Counter for blink patterns
     uint8_t http_event_blink_count; // Counter for the HTTP event blink sequence
+    volatile uint8_t global_brightness; // Global RGB brightness (0..255)
 
     esp_err_t initialize_led_strip();                                // Will be adapted to initialize WS2812
     void set_pixel_color_internal(LedIndex led_idx, RgbColor color); // Will use WS2812 methods

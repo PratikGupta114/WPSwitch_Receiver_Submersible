@@ -1,7 +1,11 @@
 
 #include "HttpsClient.h"
 #include "secrets.h"
+#include <ctype.h>
+#include <errno.h>
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define TAG "HttpsClient"
 
@@ -26,13 +30,23 @@ void freeHttpsClientResponse(HttpsClientResponse *response)
 
 size_t parseSizeTFromString(char *st)
 {
-    char *x;
-    for (x = st; *x; x++)
+    if (st == NULL || st[0] == '\0')
     {
-        if (!isdigit(*x))
+        return 0;
+    }
+    for (const char *x = st; *x; x++)
+    {
+        if (!isdigit((unsigned char)*x))
             return 0;
     }
-    return (strtoul(st, 0, 10));
+    errno = 0;
+    char *endPtr = NULL;
+    unsigned long val = strtoul(st, &endPtr, 10);
+    if (errno == ERANGE || endPtr == st || *endPtr != '\0')
+    {
+        return 0;
+    }
+    return (size_t)val;
 }
 
 esp_err_t httpClientEventHandler(esp_http_client_event_t *event)
@@ -72,7 +86,11 @@ esp_err_t httpClientEventHandler(esp_http_client_event_t *event)
         if (httpsClient->validResponse != true)
             return ESP_FAIL;
 
-        if (strcmp(event->header_key, "Content-Length") == 0)
+        if (event->header_key == NULL || event->header_value == NULL)
+        {
+            break;
+        }
+        if (strcasecmp(event->header_key, "Content-Length") == 0)
         {
             size_t contentLength = parseSizeTFromString(event->header_value);
             // ESP_LOGW(TAG, "%s() -> Content Length : %d", __func__, contentLength);
@@ -84,10 +102,11 @@ esp_err_t httpClientEventHandler(esp_http_client_event_t *event)
                 return ESP_FAIL;
             }
         }
-        else if (strcmp(event->header_key, "Content-Type") == 0 && strcmp(event->header_value, "application/json; charset=utf-8") != 0)
+        else if (strcasecmp(event->header_key, "Content-Type") == 0 &&
+                 strncasecmp(event->header_value, "application/json", 16) != 0)
         {
             // Mark this response as an invalid one and clean the http client handle
-            ESP_LOGE(TAG, "%s() -> response Content-Type : \"%s\". Currently response types of \"application/json; charset=utf-8\" are only accepted", __func__, event->header_value);
+            ESP_LOGE(TAG, "%s() -> response Content-Type : \"%s\". Only application/json responses are accepted", __func__, event->header_value);
             httpsClient->validResponse = false;
             return ESP_FAIL;
         }
@@ -116,25 +135,28 @@ esp_err_t httpClientEventHandler(esp_http_client_event_t *event)
         
         if (!esp_http_client_is_chunked_response(event->client))
         {
+            if (event->data == NULL || event->data_len <= 0)
+            {
+                break;
+            }
+            if (httpsClient->recvDataLen >= (RECV_BUFFER_LENGTH - 1))
+            {
+                ESP_LOGW(TAG, "%s() -> Buffer full, cannot append %d more bytes", 
+                         __func__, event->data_len);
+                return ESP_OK;
+            }
             // Non-chunked response - APPEND data to buffer (may arrive in multiple segments)
             ESP_LOGD(TAG, "Non-chunked data segment: %d bytes (total so far: %zu)", 
                      event->data_len, httpsClient->recvDataLen);
             
             // Calculate remaining space in buffer (leave room for null terminator)
             size_t remainingSpace = (RECV_BUFFER_LENGTH - 1) - httpsClient->recvDataLen;
-            
-            if (remainingSpace == 0)
-            {
-                ESP_LOGW(TAG, "%s() -> Buffer full, cannot append %d more bytes", 
-                         __func__, event->data_len);
-                // Don't mark as invalid - we have partial data that may be usable
-                return ESP_OK;
-            }
+            size_t incomingLen = (size_t)event->data_len;
             
             // Calculate how much we can copy
-            size_t copyLen = (event->data_len <= remainingSpace) ? event->data_len : remainingSpace;
+            size_t copyLen = (incomingLen <= remainingSpace) ? incomingLen : remainingSpace;
             
-            if (copyLen < (size_t)event->data_len)
+            if (copyLen < incomingLen)
             {
                 ESP_LOGW(TAG, "%s() -> Truncating: only %zu of %d bytes fit", 
                          __func__, copyLen, event->data_len);
@@ -166,8 +188,8 @@ esp_err_t httpClientEventHandler(esp_http_client_event_t *event)
     break;
     case HTTP_EVENT_DISCONNECTED:
     {
-        // Mark the connection to be disconnected.
-        httpsClient->httpClientClosed = false;
+        // Mark the connection as disconnected/closed.
+        httpsClient->httpClientClosed = true;
         ESP_LOGI(TAG, "Http Disconnected ");
     }
     break;
@@ -442,5 +464,101 @@ HttpsClientResponse *HttpsClient::makeGetRequestTo(const char *url, const char *
     // Free the allocated URL
     free(authenticatedUrl);
     
+    return response;
+}
+
+HttpsClientResponse *HttpsClient::makeGetRequestToWithAuth(const char *url, const char *deviceID, const char *otaToken)
+{
+    if (url == NULL || deviceID == NULL || otaToken == NULL || deviceID[0] == '\0' || otaToken[0] == '\0')
+    {
+        ESP_LOGE(TAG, "%s() -> Invalid URL/deviceID/token", __func__);
+        return NULL;
+    }
+
+    ESP_LOGI(TAG, "%s() -> Request URL: %s (header auth)", __func__, url);
+    memset(&this->httpClientConfig, 0, sizeof(esp_http_client_config_t));
+    this->httpClientConfig.url = url;
+    this->httpClientConfig.event_handler = (http_event_handle_cb)httpClientEventHandler;
+    this->httpClientConfig.user_data = this;
+    this->httpClientConfig.buffer_size = RECV_BUFFER_LENGTH;
+    this->httpClientConfig.timeout_ms = 30000;
+
+#if USE_DEVELOPMENT_SERVER == 1
+    this->httpClientConfig.transport_type = HTTP_TRANSPORT_OVER_TCP;
+#else
+    this->httpClientConfig.cert_pem = server_pem_start;
+    this->httpClientConfig.cert_len = server_pem_end - server_pem_start;
+#endif
+
+    HttpsClientResponse *response = NULL;
+    this->httpClientHandle = esp_http_client_init(&(this->httpClientConfig));
+    if (this->httpClientHandle == NULL)
+    {
+        this->httpClientClean = true;
+        this->httpClientClosed = true;
+        ESP_LOGE(TAG, "%s() -> failed to initialize http client", __func__);
+        return NULL;
+    }
+
+    esp_http_client_set_header(this->httpClientHandle, "X-Device-ID", deviceID);
+    size_t authHeaderLen = strlen("Bearer ") + strlen(otaToken) + 1;
+    char *authHeader = (char *)malloc(authHeaderLen);
+    if (authHeader == NULL)
+    {
+        this->cleanHttpClient();
+        return NULL;
+    }
+    snprintf(authHeader, authHeaderLen, "Bearer %s", otaToken);
+    esp_http_client_set_header(this->httpClientHandle, "Authorization", authHeader);
+    memset(authHeader, 0, authHeaderLen);
+    free(authHeader);
+
+    this->httpClientClean = false;
+    this->httpClientClosed = true;
+    this->validResponse = true;
+    this->recvDataLen = 0;
+
+    recvBuffer = (char *)malloc(RECV_BUFFER_LENGTH * sizeof(char));
+    if (recvBuffer == NULL)
+    {
+        ESP_LOGE(TAG, "%s() -> Failed to allocate recvBuffer", __func__);
+        this->cleanHttpClient();
+        return NULL;
+    }
+    memset(this->recvBuffer, 0x00, RECV_BUFFER_LENGTH);
+
+    esp_err_t result = esp_http_client_perform(this->httpClientHandle);
+    int statusCode = esp_http_client_get_status_code(this->httpClientHandle);
+    ESP_LOGI(TAG, "%s() -> HTTP Response: status_code=%d", __func__, statusCode);
+
+    if (result == ESP_OK && this->validResponse)
+    {
+        response = (HttpsClientResponse *)malloc(sizeof(HttpsClientResponse));
+        if (response != NULL)
+        {
+            response->bufferSize = this->recvDataLen;
+            response->buffer = (char *)malloc(this->recvDataLen + 1);
+            if (response->buffer != NULL)
+            {
+                memcpy(response->buffer, this->recvBuffer, this->recvDataLen);
+                response->buffer[this->recvDataLen] = '\0';
+                response->statusCode = getStatusCodeForNumber(statusCode);
+            }
+            else
+            {
+                free(response);
+                response = NULL;
+            }
+        }
+    }
+    else
+    {
+        ESP_LOGE(TAG, "%s() -> HTTP request failed: %s", __func__, esp_err_to_name(result));
+    }
+
+    this->closeHttpConnection();
+    this->cleanHttpClient();
+    free(this->recvBuffer);
+    this->recvBuffer = NULL;
     return response;
 }

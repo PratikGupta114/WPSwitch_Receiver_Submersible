@@ -71,6 +71,8 @@ public:
     HttpsClientResponse *makeGetRequestTo(const char *url);
     // Overload with device ID for authenticated OTA requests
     HttpsClientResponse *makeGetRequestTo(const char *url, const char *deviceID);
+    // Preferred header-based authentication (R-H9): sends X-Device-ID + Authorization: Bearer <otaToken>
+    HttpsClientResponse *makeGetRequestToWithAuth(const char *url, const char *deviceID, const char *otaToken);
 };
 
 #endif

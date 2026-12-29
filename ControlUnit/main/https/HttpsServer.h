@@ -42,6 +42,10 @@ private:
     friend esp_err_t pumpConfigPostHandler(httpd_req_t *req);
     friend esp_err_t rfConfigGetHandler(httpd_req_t *req);
     friend esp_err_t rfConfigPostHandler(httpd_req_t *req);
+    friend esp_err_t scheduleConfigGetHandler(httpd_req_t *req);
+    friend esp_err_t scheduleConfigPostHandler(httpd_req_t *req);
+    friend esp_err_t scheduleConfigPutHandler(httpd_req_t *req);
+    friend esp_err_t scheduleConfigDeleteHandler(httpd_req_t *req);
 
     // https://github.com/swarajsatvaya/UrlDecoder-C/blob/master/urldecode.h
     friend char *urlDecode(const char *str);
@@ -71,6 +75,10 @@ public:
     function<bool(const char *, char *&)> pumpConfigPostCallback;
     function<bool(char *&)> rfConfigGetCallback;
     function<bool(const char *, char *&)> rfConfigPostCallback;
+    function<bool(char *&)> scheduleConfigGetCallback;
+    function<bool(const char *, char *&)> scheduleConfigPostCallback;
+    function<bool(const char *, char *&)> scheduleConfigPutCallback;
+    function<bool(uint8_t, char *&)> scheduleConfigDeleteCallback;
 
     void setOnCredentialsSharedListener(function<void(string, string, string)> onCredentialsSharedListener);
     void setCredentialsPostCallback(function<bool(string, string, bool, char *&)> credentialsPostCallback);
@@ -90,6 +98,10 @@ public:
     void setPumpConfigPostCallback(function<bool(const char *, char *&)> pumpConfigPostCallback);
     void setRfConfigGetCallback(function<bool(char *&)> rfConfigGetCallback);
     void setRfConfigPostCallback(function<bool(const char *, char *&)> rfConfigPostCallback);
+    void setScheduleConfigGetCallback(function<bool(char *&)> scheduleConfigGetCallback);
+    void setScheduleConfigPostCallback(function<bool(const char *, char *&)> scheduleConfigPostCallback);
+    void setScheduleConfigPutCallback(function<bool(const char *, char *&)> scheduleConfigPutCallback);
+    void setScheduleConfigDeleteCallback(function<bool(uint8_t, char *&)> scheduleConfigDeleteCallback);
 
     HttpsServer()
     {

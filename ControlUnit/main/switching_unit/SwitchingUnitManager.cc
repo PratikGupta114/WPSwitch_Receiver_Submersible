@@ -22,6 +22,7 @@ SwitchingUnitManager::SwitchingUnitManager()
     , _keepAliveTimer(NULL)
 {
     _txMutex = xSemaphoreCreateMutex();
+    _transactionMutex = xSemaphoreCreateMutex();
     _transactionSemaphore = xSemaphoreCreateBinary();
 }
 
@@ -36,6 +37,9 @@ SwitchingUnitManager::~SwitchingUnitManager() {
     gpio_isr_handler_remove(CONTROL_UNIT_PRESENCE_PIN);
     if (_txMutex) {
         vSemaphoreDelete(_txMutex);
+    }
+    if (_transactionMutex) {
+        vSemaphoreDelete(_transactionMutex);
     }
     if (_transactionSemaphore) {
         vSemaphoreDelete(_transactionSemaphore);
@@ -487,6 +491,11 @@ void SwitchingUnitManager::processFrame(const switching_proto_frame_t& frame) {
 }
 
 void SwitchingUnitManager::sendFrame(uint8_t type, uint8_t id, const uint8_t* payload, uint8_t len) {
+    if (len > PROTO_MAX_PAYLOAD || (len > 0 && payload == NULL)) {
+        ESP_LOGE(TAG, "sendFrame: Invalid payload length %u or NULL payload", len);
+        return;
+    }
+
     uint8_t tx_buf[24];
     tx_buf[0] = PROTO_SOF;
     tx_buf[1] = type;
@@ -494,15 +503,19 @@ void SwitchingUnitManager::sendFrame(uint8_t type, uint8_t id, const uint8_t* pa
     tx_buf[3] = len;
     
     uint8_t checksum = type ^ id ^ len;  // XOR to match SwitchingUnit comm_protocol
-    for (int i = 0; i < len; i++) {
+    for (uint8_t i = 0; i < len; i++) {
         tx_buf[4 + i] = payload[i];
         checksum ^= payload[i];  // XOR to match SwitchingUnit comm_protocol
     }
     tx_buf[4 + len] = checksum;
     
-    if (xSemaphoreTake(_txMutex, portMAX_DELAY) == pdTRUE) {
+    if (_txMutex && xSemaphoreTake(_txMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         uart_write_bytes(CONTROL_UNIT_UART_PORT, tx_buf, 5 + len);
         xSemaphoreGive(_txMutex);
+    } else if (!_txMutex) {
+        uart_write_bytes(CONTROL_UNIT_UART_PORT, tx_buf, 5 + len);
+    } else {
+        ESP_LOGW(TAG, "sendFrame: Timed out acquiring TX mutex");
     }
 }
 
@@ -511,6 +524,10 @@ void IRAM_ATTR SwitchingUnitManager::presenceIsrHandler(void* arg) {
 }
 
 esp_err_t SwitchingUnitManager::executeTransaction(uint8_t type, uint8_t id, const uint8_t* tx_payload, uint8_t tx_len, switching_proto_frame_t& rx_frame, uint32_t timeout_ms) {
+    if (_transactionMutex && xSemaphoreTake(_transactionMutex, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
     _expectedResponseType = PROTO_TYPE_RESPONSE;
     _expectedResponseId = id;
     _waitingForResponse = true;
@@ -519,13 +536,18 @@ esp_err_t SwitchingUnitManager::executeTransaction(uint8_t type, uint8_t id, con
     
     sendFrame(type, id, tx_payload, tx_len);
     
+    esp_err_t result = ESP_ERR_TIMEOUT;
     if (xSemaphoreTake(_transactionSemaphore, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
         rx_frame = _pendingResponse;
-        return ESP_OK;
+        result = ESP_OK;
     } else {
         _waitingForResponse = false;
-        return ESP_ERR_TIMEOUT;
     }
+
+    if (_transactionMutex) {
+        xSemaphoreGive(_transactionMutex);
+    }
+    return result;
 }
 
 void SwitchingUnitManager::keepAliveTimerCallback(TimerHandle_t xTimer) {

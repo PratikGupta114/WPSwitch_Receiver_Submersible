@@ -454,7 +454,7 @@ menu "WPSwitch Receiver Configuration"
         config OTA_TASK_STACK_DEPTH
             int "OTA Task Stack Depth"
             range 4096 16384
-            default 5376
+            default 6400
             help
                 Stack depth for OTA task in bytes.
                 
@@ -501,6 +501,20 @@ menu "WPSwitch Receiver Configuration"
             default 85
             help
                 Maximum water level percentage at which to stop the pump automatically.
+
+        config SCHEDULE_MAX_ENTRIES
+            int "Maximum Number of Pump Schedules"
+            range 1 10
+            default 5
+            help
+                Maximum number of scheduled pump runs stored in NVS.
+
+        config SCHEDULE_CHECK_INTERVAL_SEC
+            int "Schedule Checker Interval (seconds)"
+            range 10 60
+            default 30
+            help
+                Interval for the FreeRTOS schedule checker task to evaluate schedules against RTC.
 
         config PUMP_IMMEDIATE_STALL_CHECK_INTERVAL_MS
             int "Immediate Stall Check Interval (ms)"
@@ -725,22 +739,6 @@ menu "WPSwitch Receiver Configuration"
                 default 5
                 help
                     Priority level for WiFi reconnection task.
-        endmenu
-
-        menu "Schedule Configuration"
-            config SCHEDULE_MAX_ENTRIES
-                int "Maximum Schedule Entries"
-                range 1 10
-                default 5
-                help
-                    Maximum number of scheduled pump run entries stored on-device.
-
-            config SCHEDULE_CHECK_INTERVAL_SEC
-                int "Schedule Check Interval (seconds)"
-                range 5 300
-                default 30
-                help
-                    Interval in seconds between schedule evaluation checks in background task.
         endmenu
     endmenu
 

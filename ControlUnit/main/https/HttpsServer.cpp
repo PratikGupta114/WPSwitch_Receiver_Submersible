@@ -36,14 +36,23 @@ char *urlDecode(const char *str)
 {
     // int d = 0; /* whether or not the string is decoded */
 
+    if (str == NULL)
+    {
+        return NULL;
+    }
+
     char *dStr = (char *)malloc(strlen(str) + 1);
+    if (dStr == NULL)
+    {
+        return NULL;
+    }
     char eStr[] = "00"; /* for a hex code */
 
     strcpy(dStr, str);
 
     // while(!d) {
     // d = 1;
-    int i; /* the counter for the string */
+    size_t i; /* the counter for the string */
 
     for (i = 0; i < strlen(dStr); ++i)
     {
@@ -53,7 +62,7 @@ char *urlDecode(const char *str)
             if (dStr[i + 1] == 0)
                 return dStr;
 
-            if (isxdigit(dStr[i + 1]) && isxdigit(dStr[i + 2]))
+            if (isxdigit((unsigned char)dStr[i + 1]) && isxdigit((unsigned char)dStr[i + 2]))
             {
 
                 // d = 0;
@@ -118,6 +127,47 @@ static esp_err_t healthCheckHandler(httpd_req_t *req)
     return ESP_OK;
 }
 
+static esp_err_t recvFullRequestBody(httpd_req_t *req, char *buf, size_t bufSize)
+{
+    if (req == NULL || buf == NULL || bufSize == 0)
+    {
+        return ESP_FAIL;
+    }
+    if (req->content_len >= bufSize)
+    {
+        ESP_LOGE(TAG, "Request content length (%d) exceeds buffer capacity (%zu)", req->content_len, bufSize - 1);
+        httpd_resp_set_status(req, "413 Payload Too Large");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, "{\"message\":\"Request body too large\"}", HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+
+    size_t total = 0;
+    const size_t expected = (size_t)req->content_len;
+    int timeoutRetries = 0;
+    while (total < expected)
+    {
+        int ret = httpd_req_recv(req, buf + total, expected - total);
+        if (ret == HTTPD_SOCK_ERR_TIMEOUT)
+        {
+            if (++timeoutRetries >= 3)
+            {
+                httpd_resp_send_408(req);
+                return ESP_FAIL;
+            }
+            continue;
+        }
+        if (ret <= 0)
+        {
+            return ESP_FAIL;
+        }
+        total += (size_t)ret;
+    }
+
+    buf[total] = '\0';
+    return ESP_OK;
+}
+
 esp_err_t credentialsExchangeRequestHandler(httpd_req_t *req)
 {
     if (check_rate_limit(req) != ESP_OK)
@@ -126,33 +176,19 @@ esp_err_t credentialsExchangeRequestHandler(httpd_req_t *req)
     }
     // Now let's read the request
 
-    HttpsServer httpsServer = *((HttpsServer *)req->user_ctx);
-
-    char content[120];
-
-    /* Truncate if content length larger than the buffer */
-    size_t recv_size = std::min(req->content_len, sizeof(content));
-    int ret = httpd_req_recv(req, content, recv_size);
-
-    if (ret <= 0)
+    HttpsServer *httpsServer = (HttpsServer *)req->user_ctx;
+    if (httpsServer == NULL)
     {
-        /* 0 return value indicates connection closed */
-        /* Check if timeout occurred */
-
-        if (ret == HTTPD_SOCK_ERR_TIMEOUT)
-        {
-            /* In case of timeout one can choose to retry calling
-             * httpd_req_recv(), but to keep it simple, here we
-             * respond with an HTTP 408 (Request Timeout) error */
-            httpd_resp_send_408(req);
-        }
-
-        /* In case of error, returning ESP_FAIL will
-         * ensure that the underlying socket is closed */
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "{\"message\":\"Unexpected error occurred\"}");
         return ESP_FAIL;
     }
-    // Let's add a null terminator at the end of the string.
-    content[recv_size] = '\0';
+
+    char content[120];
+    if (recvFullRequestBody(req, content, sizeof(content)) != ESP_OK)
+    {
+        return ESP_FAIL;
+    }
 
     cJSON *root = cJSON_Parse(content);
     if (root == NULL)
@@ -190,8 +226,8 @@ esp_err_t credentialsExchangeRequestHandler(httpd_req_t *req)
     httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
 
     // ESP_LOGI(TAG, "SSID : %s | Password : %s | Token : %s ", ssid, password, token);
-    if (httpsServer.onCredentialsSharedListener != NULL)
-        httpsServer.onCredentialsSharedListener(ssid, password, token);
+    if (httpsServer->onCredentialsSharedListener != NULL)
+        httpsServer->onCredentialsSharedListener(ssid, password, token);
 
     return ESP_OK;
 }
@@ -206,33 +242,10 @@ esp_err_t credentialsPostHandler(httpd_req_t *req)
     ESP_LOGI(TAG, "HTTP: POST /wifi-credential - ContentLength=%d", req->content_len);
 
     char contentBuffer[MAX_CONTENT_BUFFER_SIZE];
-    size_t receivngSize = MIN(MAX_CONTENT_BUFFER_SIZE - 1, req->content_len);  // Leave room for null terminator
-    if (receivngSize < req->content_len)
+    if (recvFullRequestBody(req, contentBuffer, sizeof(contentBuffer)) != ESP_OK)
     {
-        ESP_LOGE(TAG, "Request content length size more than the buffer size");
-    }
-    int ret = httpd_req_recv(req, contentBuffer, receivngSize);
-
-    if (ret <= 0)
-    {
-        /* 0 return value indicates connection closed */
-        /* Check if timeout occurred */
-
-        if (ret == HTTPD_SOCK_ERR_TIMEOUT)
-        {
-            /* In case of timeout one can choose to retry calling
-             * httpd_req_recv(), but to keep it simple, here we
-             * respond with an HTTP 408 (Request Timeout) error */
-            httpd_resp_send_408(req);
-        }
-
-        /* In case of error, returning ESP_FAIL will
-         * ensure that the underlying socket is closed */
         return ESP_FAIL;
     }
-
-    // Let's add a null terminator at the end of the response.
-    contentBuffer[receivngSize] = '\0';
 
     cJSON *root = cJSON_Parse(contentBuffer);
 
@@ -246,20 +259,23 @@ esp_err_t credentialsPostHandler(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    if (!cJSON_HasObjectItem(root, "ssid") || !cJSON_HasObjectItem(root, "password") || !cJSON_HasObjectItem(root, "connect"))
+    cJSON *ssidItem = cJSON_GetObjectItem(root, "ssid");
+    cJSON *passwordItem = cJSON_GetObjectItem(root, "password");
+    cJSON *connectItem = cJSON_GetObjectItem(root, "connect");
+    if (!cJSON_IsString(ssidItem) || !cJSON_IsString(passwordItem) || !cJSON_IsString(connectItem))
     {
         // Error while parsing the json object.
         // hence send an error response
-        ESP_LOGE(TAG, "Invalid Request Body; Request body does not contain ssid or password or connect bool flag");
+        ESP_LOGE(TAG, "Invalid Request Body; Request body must contain string ssid, password, and connect fields");
         cJSON_Delete(root);  // Clean up cJSON object (Requirement 6.1)
         httpd_resp_set_type(req, "application/json");
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "{\"message\":\"Invalid Request Body\"}");
         return ESP_FAIL;
     }
 
-    string ssid = cJSON_GetObjectItem(root, "ssid")->valuestring;
-    string password = cJSON_GetObjectItem(root, "password")->valuestring;
-    string connectString = cJSON_GetObjectItem(root, "connect")->valuestring;
+    string ssid = ssidItem->valuestring;
+    string password = passwordItem->valuestring;
+    string connectString = connectItem->valuestring;
 
     bool connect = connectString.compare("true") == 0 ? true : false;
 
@@ -611,7 +627,7 @@ esp_err_t exitConfigModeHandler(httpd_req_t *req)
         return ESP_FAIL;
     }
     HttpsServer *httpsServer = (HttpsServer *)req->user_ctx;
-    ESP_LOGI(TAG, "HTTP: POST /exitConfigMode - Exiting configuration mode, device will restart");
+    ESP_LOGI(TAG, "HTTP: POST %s - Exiting configuration mode, device will restart", req->uri);
 
     if (httpsServer->exitConfigModeCallback == NULL)
     {
@@ -683,18 +699,10 @@ esp_err_t systemConfigPostHandler(httpd_req_t *req)
     HttpsServer *httpsServer = (HttpsServer *)req->user_ctx;
     ESP_LOGI(TAG, "HTTP: POST /system-config - Updating system configuration");
     char content[MAX_CONTENT_BUFFER_SIZE];
-    size_t recv_size = MIN(req->content_len, sizeof(content) - 1);  // Leave room for null terminator
-    int ret = httpd_req_recv(req, content, recv_size);
-
-    if (ret <= 0)
+    if (recvFullRequestBody(req, content, sizeof(content)) != ESP_OK)
     {
-        if (ret == HTTPD_SOCK_ERR_TIMEOUT)
-        {
-            httpd_resp_send_408(req);
-        }
         return ESP_FAIL;
     }
-    content[recv_size] = '\0';
 
     if (httpsServer->systemConfigPostCallback == NULL)
     {
@@ -779,18 +787,10 @@ esp_err_t pumpConfigPostHandler(httpd_req_t *req)
     HttpsServer *httpsServer = (HttpsServer *)req->user_ctx;
     ESP_LOGI(TAG, "HTTP: POST /pump-config - Updating pump configuration");
     char content[MAX_CONTENT_BUFFER_SIZE];
-    size_t recv_size = MIN(req->content_len, sizeof(content) - 1);  // Leave room for null terminator
-    int ret = httpd_req_recv(req, content, recv_size);
-
-    if (ret <= 0)
+    if (recvFullRequestBody(req, content, sizeof(content)) != ESP_OK)
     {
-        if (ret == HTTPD_SOCK_ERR_TIMEOUT)
-        {
-            httpd_resp_send_408(req);
-        }
         return ESP_FAIL;
     }
-    content[recv_size] = '\0';
 
     if (httpsServer->pumpConfigPostCallback == NULL)
     {
@@ -875,18 +875,10 @@ esp_err_t rfConfigPostHandler(httpd_req_t *req)
     HttpsServer *httpsServer = (HttpsServer *)req->user_ctx;
     ESP_LOGI(TAG, "HTTP: POST /rf_config - Updating RF module configuration");
     char content[MAX_CONTENT_BUFFER_SIZE];
-    size_t recv_size = MIN(req->content_len, sizeof(content) - 1);  // Leave room for null terminator
-    int ret = httpd_req_recv(req, content, recv_size);
-
-    if (ret <= 0)
+    if (recvFullRequestBody(req, content, sizeof(content)) != ESP_OK)
     {
-        if (ret == HTTPD_SOCK_ERR_TIMEOUT)
-        {
-            httpd_resp_send_408(req);
-        }
         return ESP_FAIL;
     }
-    content[recv_size] = '\0';
 
     if (httpsServer->rfConfigPostCallback == NULL)
     {
@@ -902,6 +894,248 @@ esp_err_t rfConfigPostHandler(httpd_req_t *req)
     if (!success || jsonResultStringHolder == NULL)
     {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "{\"message\":\"Failed to update RF configuration\"}");
+        if (jsonResultStringHolder != NULL)
+        {
+            free(jsonResultStringHolder);
+        }
+        return ESP_FAIL;
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, jsonResultStringHolder, HTTPD_RESP_USE_STRLEN);
+    free(jsonResultStringHolder);
+
+    if (httpsServer->httpEventCallback != NULL)
+    {
+        httpsServer->httpEventCallback();
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t scheduleConfigGetHandler(httpd_req_t *req)
+{
+    if (check_rate_limit(req) != ESP_OK)
+    {
+        return ESP_FAIL;
+    }
+    HttpsServer *httpsServer = (HttpsServer *)req->user_ctx;
+
+    if (httpsServer->scheduleConfigGetCallback == NULL)
+    {
+        ESP_LOGE(TAG, "scheduleConfigGetCallback not set !");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "{\"message\":\"Unexpected error occurred\"}");
+        return ESP_FAIL;
+    }
+
+    char *jsonResultStringHolder = NULL;
+    bool success = httpsServer->scheduleConfigGetCallback(jsonResultStringHolder);
+
+    if (!success || jsonResultStringHolder == NULL)
+    {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "{\"message\":\"Failed to get schedule configuration\"}");
+        if (jsonResultStringHolder != NULL)
+        {
+            free(jsonResultStringHolder);
+        }
+        return ESP_FAIL;
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, jsonResultStringHolder, HTTPD_RESP_USE_STRLEN);
+    free(jsonResultStringHolder);
+
+    if (httpsServer->httpEventCallback != NULL)
+    {
+        httpsServer->httpEventCallback();
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t scheduleConfigPostHandler(httpd_req_t *req)
+{
+    if (check_rate_limit(req) != ESP_OK)
+    {
+        return ESP_FAIL;
+    }
+    HttpsServer *httpsServer = (HttpsServer *)req->user_ctx;
+    ESP_LOGI(TAG, "HTTP: POST /schedule-config - Adding schedule entry");
+    char content[MAX_CONTENT_BUFFER_SIZE];
+    if (recvFullRequestBody(req, content, sizeof(content)) != ESP_OK)
+    {
+        return ESP_FAIL;
+    }
+
+    if (httpsServer->scheduleConfigPostCallback == NULL)
+    {
+        ESP_LOGE(TAG, "scheduleConfigPostCallback not set !");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "{\"message\":\"Unexpected error occurred\"}");
+        return ESP_FAIL;
+    }
+
+    char *jsonResultStringHolder = NULL;
+    bool success = httpsServer->scheduleConfigPostCallback(content, jsonResultStringHolder);
+
+    if (!success || jsonResultStringHolder == NULL)
+    {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "{\"message\":\"Failed to add schedule\"}");
+        if (jsonResultStringHolder != NULL)
+        {
+            free(jsonResultStringHolder);
+        }
+        return ESP_FAIL;
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, jsonResultStringHolder, HTTPD_RESP_USE_STRLEN);
+    free(jsonResultStringHolder);
+
+    if (httpsServer->httpEventCallback != NULL)
+    {
+        httpsServer->httpEventCallback();
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t scheduleConfigPutHandler(httpd_req_t *req)
+{
+    if (check_rate_limit(req) != ESP_OK)
+    {
+        return ESP_FAIL;
+    }
+    HttpsServer *httpsServer = (HttpsServer *)req->user_ctx;
+    ESP_LOGI(TAG, "HTTP: PUT /schedule-config - Editing schedule entry / master toggle");
+    char content[MAX_CONTENT_BUFFER_SIZE];
+    if (recvFullRequestBody(req, content, sizeof(content)) != ESP_OK)
+    {
+        return ESP_FAIL;
+    }
+
+    if (httpsServer->scheduleConfigPutCallback == NULL)
+    {
+        ESP_LOGE(TAG, "scheduleConfigPutCallback not set !");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "{\"message\":\"Unexpected error occurred\"}");
+        return ESP_FAIL;
+    }
+
+    char *jsonResultStringHolder = NULL;
+    bool success = httpsServer->scheduleConfigPutCallback(content, jsonResultStringHolder);
+
+    if (!success || jsonResultStringHolder == NULL)
+    {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "{\"message\":\"Failed to update schedule configuration\"}");
+        if (jsonResultStringHolder != NULL)
+        {
+            free(jsonResultStringHolder);
+        }
+        return ESP_FAIL;
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, jsonResultStringHolder, HTTPD_RESP_USE_STRLEN);
+    free(jsonResultStringHolder);
+
+    if (httpsServer->httpEventCallback != NULL)
+    {
+        httpsServer->httpEventCallback();
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t scheduleConfigDeleteHandler(httpd_req_t *req)
+{
+    if (check_rate_limit(req) != ESP_OK)
+    {
+        return ESP_FAIL;
+    }
+    HttpsServer *httpsServer = (HttpsServer *)req->user_ctx;
+    ESP_LOGI(TAG, "HTTP: DELETE /schedule-config - Deleting schedule entry");
+
+    size_t queryStringLength = httpd_req_get_url_query_len(req);
+    if (queryStringLength <= 0)
+    {
+        ESP_LOGE(TAG, "Request does not contain a valid query string !");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "{\"message\":\"valid query missing from request\"}");
+        return ESP_FAIL;
+    }
+
+    char *queryString = (char *)malloc((queryStringLength + 1) * sizeof(char));
+    if (queryString == NULL)
+    {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "{\"message\":\"Memory allocation failed\"}");
+        return ESP_FAIL;
+    }
+
+    esp_err_t result = httpd_req_get_url_query_str(req, queryString, queryStringLength + 1);
+    if (result != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Error while getting request query string | %s", esp_err_to_name(result));
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "{\"message\":\"Unexpected error occurred\"}");
+        free(queryString);
+        return ESP_FAIL;
+    }
+
+    char idBuffer[8];
+    if (httpd_query_key_value(queryString, "id", idBuffer, sizeof(idBuffer)) != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Invalid or missing schedule id !");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "{\"message\":\"Invalid or missing id parameter\"}");
+        free(queryString);
+        return ESP_FAIL;
+    }
+    free(queryString);
+
+    if (idBuffer[0] == '\0')
+    {
+        ESP_LOGE(TAG, "Empty schedule id parameter");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "{\"message\":\"Invalid or missing id parameter\"}");
+        return ESP_FAIL;
+    }
+    for (size_t i = 0; idBuffer[i] != '\0'; ++i)
+    {
+        if (!isdigit((unsigned char)idBuffer[i]))
+        {
+            ESP_LOGE(TAG, "Non-numeric schedule id: %s", idBuffer);
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "{\"message\":\"Schedule id must be a digit (0-4)\"}");
+            return ESP_FAIL;
+        }
+    }
+    char *endPtr = NULL;
+    long idVal = strtol(idBuffer, &endPtr, 10);
+    if (endPtr == idBuffer || *endPtr != '\0' || idVal < 0 || idVal >= 5)
+    {
+        ESP_LOGE(TAG, "Schedule id out of range: %ld", idVal);
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "{\"message\":\"Schedule id out of range (0-4)\"}");
+        return ESP_FAIL;
+    }
+    uint8_t id = (uint8_t)idVal;
+
+    if (httpsServer->scheduleConfigDeleteCallback == NULL)
+    {
+        ESP_LOGE(TAG, "scheduleConfigDeleteCallback not set !");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "{\"message\":\"Unexpected error occurred\"}");
+        return ESP_FAIL;
+    }
+
+    char *jsonResultStringHolder = NULL;
+    bool success = httpsServer->scheduleConfigDeleteCallback(id, jsonResultStringHolder);
+
+    if (!success || jsonResultStringHolder == NULL)
+    {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "{\"message\":\"Failed to delete schedule\"}");
         if (jsonResultStringHolder != NULL)
         {
             free(jsonResultStringHolder);
@@ -938,7 +1172,7 @@ httpd_handle_t HttpsServer::configureHttpsServer(void)
     httpsConfiguration.httpd.core_id = HTTPS_SERVER_TASK_CORE_ID;
     httpsConfiguration.httpd.task_priority = HTTPS_SERVER_TASK_PRIORITY;
     httpsConfiguration.httpd.stack_size = HTTPS_SERVER_TASK_STACK_SIZE;
-    httpsConfiguration.httpd.max_uri_handlers = 20;
+    httpsConfiguration.httpd.max_uri_handlers = 32;
     httpsConfiguration.httpd.max_open_sockets = 3;  // Allow 3 concurrent connections for config mode
     httpsConfiguration.httpd.recv_wait_timeout = 20;
     httpsConfiguration.httpd.send_wait_timeout = 20;
@@ -957,7 +1191,7 @@ httpd_handle_t HttpsServer::configureHttpsServer(void)
     config.core_id = HTTPS_SERVER_TASK_CORE_ID;
     config.task_priority = HTTPS_SERVER_TASK_PRIORITY;
     config.stack_size = HTTPS_SERVER_TASK_STACK_SIZE;
-    config.max_uri_handlers = 20;
+    config.max_uri_handlers = 32;
     config.max_open_sockets = 3;  // Allow 3 concurrent connections for config mode
     config.recv_wait_timeout = 20;
     config.send_wait_timeout = 20;
@@ -1028,6 +1262,13 @@ httpd_handle_t HttpsServer::configureHttpsServer(void)
             .user_ctx = this,
         };
 
+        httpd_uri_t deviceInfoAliasGetUri = {
+            .uri = "/device_info",
+            .method = HTTP_GET,
+            .handler = deviceInfoGetHandler,
+            .user_ctx = this,
+        };
+
         httpd_uri_t wifiApDisconnectPostUri = {
             .uri = "/disconnect-ap",
             .method = HTTP_POST,
@@ -1037,6 +1278,13 @@ httpd_handle_t HttpsServer::configureHttpsServer(void)
 
         httpd_uri_t exitConfigModePostUri = {
             .uri = "/exitConfigMode",
+            .method = HTTP_POST,
+            .handler = exitConfigModeHandler,
+            .user_ctx = this,
+        };
+
+        httpd_uri_t exitConfigAliasPostUri = {
+            .uri = "/exit_config",
             .method = HTTP_POST,
             .handler = exitConfigModeHandler,
             .user_ctx = this,
@@ -1078,6 +1326,30 @@ httpd_handle_t HttpsServer::configureHttpsServer(void)
             .handler = rfConfigPostHandler,
             .user_ctx = this};
 
+        httpd_uri_t scheduleConfigGetUri = {
+            .uri = "/schedule-config",
+            .method = HTTP_GET,
+            .handler = scheduleConfigGetHandler,
+            .user_ctx = this};
+
+        httpd_uri_t scheduleConfigPostUri = {
+            .uri = "/schedule-config",
+            .method = HTTP_POST,
+            .handler = scheduleConfigPostHandler,
+            .user_ctx = this};
+
+        httpd_uri_t scheduleConfigPutUri = {
+            .uri = "/schedule-config",
+            .method = HTTP_PUT,
+            .handler = scheduleConfigPutHandler,
+            .user_ctx = this};
+
+        httpd_uri_t scheduleConfigDeleteUri = {
+            .uri = "/schedule-config",
+            .method = HTTP_DELETE,
+            .handler = scheduleConfigDeleteHandler,
+            .user_ctx = this};
+
         httpd_register_uri_handler(this->httpsServerHandle, &invalidGetUri);
         httpd_register_uri_handler(this->httpsServerHandle, &invalidPostUri);
         httpd_register_uri_handler(this->httpsServerHandle, &healthCheckGetUri);
@@ -1087,14 +1359,20 @@ httpd_handle_t HttpsServer::configureHttpsServer(void)
         httpd_register_uri_handler(this->httpsServerHandle, &wiFiApScanGetUri);
         httpd_register_uri_handler(this->httpsServerHandle, &wifiStatusGetUri);
         httpd_register_uri_handler(this->httpsServerHandle, &deviceInfoGetUri);
+        httpd_register_uri_handler(this->httpsServerHandle, &deviceInfoAliasGetUri);
         httpd_register_uri_handler(this->httpsServerHandle, &wifiApDisconnectPostUri);
         httpd_register_uri_handler(this->httpsServerHandle, &exitConfigModePostUri);
+        httpd_register_uri_handler(this->httpsServerHandle, &exitConfigAliasPostUri);
         httpd_register_uri_handler(this->httpsServerHandle, &systemConfigGetUri);
         httpd_register_uri_handler(this->httpsServerHandle, &systemConfigPostUri);
         httpd_register_uri_handler(this->httpsServerHandle, &pumpConfigGetUri);
         httpd_register_uri_handler(this->httpsServerHandle, &pumpConfigPostUri);
         httpd_register_uri_handler(this->httpsServerHandle, &rfConfigGetUri);
         httpd_register_uri_handler(this->httpsServerHandle, &rfConfigPostUri);
+        httpd_register_uri_handler(this->httpsServerHandle, &scheduleConfigGetUri);
+        httpd_register_uri_handler(this->httpsServerHandle, &scheduleConfigPostUri);
+        httpd_register_uri_handler(this->httpsServerHandle, &scheduleConfigPutUri);
+        httpd_register_uri_handler(this->httpsServerHandle, &scheduleConfigDeleteUri);
     }
 
     uint32_t freeHeapSize = xPortGetFreeHeapSize();
@@ -1205,4 +1483,24 @@ void HttpsServer::setRfConfigGetCallback(function<bool(char *&)> rfConfigGetCall
 void HttpsServer::setRfConfigPostCallback(function<bool(const char *, char *&)> rfConfigPostCallback)
 {
     this->rfConfigPostCallback = rfConfigPostCallback;
+}
+
+void HttpsServer::setScheduleConfigGetCallback(function<bool(char *&)> scheduleConfigGetCallback)
+{
+    this->scheduleConfigGetCallback = scheduleConfigGetCallback;
+}
+
+void HttpsServer::setScheduleConfigPostCallback(function<bool(const char *, char *&)> scheduleConfigPostCallback)
+{
+    this->scheduleConfigPostCallback = scheduleConfigPostCallback;
+}
+
+void HttpsServer::setScheduleConfigPutCallback(function<bool(const char *, char *&)> scheduleConfigPutCallback)
+{
+    this->scheduleConfigPutCallback = scheduleConfigPutCallback;
+}
+
+void HttpsServer::setScheduleConfigDeleteCallback(function<bool(uint8_t, char *&)> scheduleConfigDeleteCallback)
+{
+    this->scheduleConfigDeleteCallback = scheduleConfigDeleteCallback;
 }

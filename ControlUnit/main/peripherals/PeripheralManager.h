@@ -7,6 +7,7 @@
 #include "freertos/timers.h"
 #include "freertos/semphr.h"
 #include "BuzzerControl.h"
+#include "DisplayBrightness.h"
 
 #include "board_pins.h"
 
@@ -68,6 +69,9 @@ private:
     uint64_t configButtonPressStartTime; // microseconds
     TimerHandle_t configButtonTimer;
     bool configButtonLongPressTriggered;
+    volatile uint8_t displayBrightnessPercent = DISPLAY_DEFAULT_BRIGHTNESS_PERCENT;
+    uint8_t displayLastLeftByte = 0;
+    uint8_t displayLastRightByte = 0;
 
     std::function<void()> onConfigButtonClickedListener;
     std::function<void()> onConfigButtonLongPressedListener;
@@ -92,6 +96,8 @@ public:
     void enableRFModuleProgramMode();
     void disableRFModuleProgramMode();
     void displayTwoDigitNumber(uint8_t number);
+    void setDisplayBrightness(uint8_t brightnessPercent);
+    uint8_t getDisplayBrightness() const;
 
     void setOnMotorToggleButtonPressedListener(function<void()> onMotorToggleButtonPressedListener);
     void setOnConfigButtonClickedListener(function<void()> onConfigButtonClickedListener);

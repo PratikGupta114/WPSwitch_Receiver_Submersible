@@ -46,8 +46,8 @@ The WPSwitch Receiver Submersible is physically and logically split into two mic
 
 ### 1.1 The Control Unit (CU) — Brain & Cloud Interface
 - **Microcontroller:** ESP32 (Dual-core Xtensa LX6, 240 MHz)
-- **Software Stack:** ESP-IDF v5.x, FreeRTOS, C++
-- **Role:** High-level supervisor. Manages cloud communication (MQTT 5 over TLS to EMQX broker), OTA firmware updates via Firebase Cloud Functions, local display/indication (74HC595 7-segment display, WS2812B NeoPixel, buzzer), RTC timekeeping (DS1307 I2C), and RF receiver parsing for water level sensors. It evaluates water levels and makes decisions to turn the pump on or off.
+- **Software Stack:** ESP-IDF v6.0.x, FreeRTOS, C++
+- **Role:** High-level supervisor. Manages cloud communication (MQTT 5 over TLS to EMQX broker), OTA firmware updates via Firebase Cloud Functions, local display/indication (74HC595 7-segment display with 4 kHz cache-safe `gptimer` software PWM & IST day/night auto-brightness, WS2812B NeoPixel with runtime brightness scaling, buzzer), RTC timekeeping (DS1307 I2C), automated pump scheduling (`ScheduleManager` with RESTful CRUD & mutex protection), non-preemptive task coordination (`SystemTaskManager`), and RF receiver parsing for water level sensors. It evaluates water levels and makes decisions to turn the pump on or off.
 
 ### 1.2 The Switching Unit (SU) — Safe & Deterministic Actuator
 - **Microcontroller:** CH32V003A4M6 (RISC-V RV32EC, 48 MHz, 16 KB Flash, 2 KB SRAM)
@@ -65,9 +65,11 @@ WPSwitch_Receiver_Submersible/
 │   │   ├── https/           # Local Captive Portal & Firebase REST API
 │   │   ├── mqtt/            # MQTT 5 connectivity & command parser
 │   │   ├── ota/             # Firebase Cloud Function OTA manager
-│   │   ├── peripherals/     # Buttons, Buzzer, I2C RTC, RF UART
+│   │   ├── peripherals/     # Buttons, Buzzer, I2C RTC, RF UART, 7-seg PWM brightness
 │   │   ├── pump_controller/ # State machine for auto pump gating
+│   │   ├── schedule/        # ScheduleManager (NVS-backed schedules, REST CRUD)
 │   │   ├── switching_unit/  # IPC bridge to CH32 Switching Unit
+│   │   ├── utils/           # HeapMonitor, LogOpt, SystemTaskManager
 │   │   └── wifi/            # WiFi station/AP credential manager
 │   ├── partitions.csv       # Custom OTA partitioning layout
 │   └── ProjectOverview.md   # Detailed CU specification & documentation
@@ -104,7 +106,7 @@ Every message consists of a binary packet structured as:
 └──────┴──────┴─────┴─────┴─────────────────┴──────────┘
 ```
 - **SOF (Start of Frame):** Fixed byte `0xAA`
-- **Type:** `0x01` (Command), `0x02` (Request), `0x03` (Response), `0x04` (Event)
+- **Type:** `0x01` (Command), `0x02` (Response), `0x03` (Event), `0x04` (Request)
 - **ID:** Action/Query identifier (e.g., `CMD_PUMP_ON` = `0x01`)
 - **Len:** Payload byte length (max 16)
 - **Checksum:** XOR of `Type`, `ID`, `Len`, and all `Payload` bytes.

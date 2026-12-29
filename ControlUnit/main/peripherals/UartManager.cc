@@ -4,6 +4,7 @@
 #include "mbedtls/base64.h"
 #include "UartManager.h"
 #include "esp_log.h"
+#include "utils/LogOpt.h"
 #include "esp_timer.h"
 #include "string.h"
 #include "math.h"
@@ -280,9 +281,11 @@ void receiverPortDataReceptionTask(void *args)
                                      uartManager->rxBufferIndex, totalChunksInPacket, 
                                      packetDurationMs, decodeResult);
                             
+#if !CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
                             // Hex dump on decode failure
                             ESP_LOG_BUFFER_HEX_LEVEL(TAG, uartManager->rxBuffer, 
                                                      MIN(uartManager->rxBufferIndex, 32), ESP_LOG_WARN);
+#endif
                             
                             if (decodeResult == ESP_ERR_INVALID_CRC) {
                                 ESP_LOGW(TAG, "CRC32 verification failed");
@@ -404,6 +407,13 @@ void UartManager::sendData(char *data, size_t length)
         return;
     }
 
+    if (length == 0 || data == NULL || length > (MAX_PACKET_SIZE - 1 - CRC32_SIZE))
+    {
+        ESP_LOGE(TAG, "sendData: Invalid length (%zu) or NULL data", length);
+        xSemaphoreGive(uartPortAccessMutex);
+        return;
+    }
+
     ESP_LOGI(TAG, "sendData: Preparing to send %d bytes", length);
     
     // Prepare packet with type byte
@@ -501,6 +511,11 @@ void UartManager::initReceiverPort(function<bool(char *, size_t)> onReceiverPort
         .flags = {},
     };
 
+    // Install and configure UART driver BEFORE spawning the RX task
+    ESP_ERROR_CHECK(uart_driver_install(UART_PORT_FOR_RECEIVER, UART_BUFFER_SIZE, UART_BUFFER_SIZE, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_param_config(UART_PORT_FOR_RECEIVER, &uartConfiguration));
+    ESP_ERROR_CHECK(uart_set_pin(UART_PORT_FOR_RECEIVER, RECEIVER_PORT_TX, RECEIVER_PORT_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+
     xTaskCreatePinnedToCore(
         receiverPortDataReceptionTask,
         "receiver_port_data_reception_task",
@@ -509,13 +524,6 @@ void UartManager::initReceiverPort(function<bool(char *, size_t)> onReceiverPort
         configMAX_PRIORITIES - 1,
         NULL,
         APP_CPU_NUM);
-
-    // Let's yield to the task created recently
-    vTaskDelay(5 / portTICK_PERIOD_MS);
-
-    ESP_ERROR_CHECK(uart_driver_install(UART_PORT_FOR_RECEIVER, UART_BUFFER_SIZE, UART_BUFFER_SIZE, 0, NULL, 0));
-    ESP_ERROR_CHECK(uart_param_config(UART_PORT_FOR_RECEIVER, &uartConfiguration));
-    ESP_ERROR_CHECK(uart_set_pin(UART_PORT_FOR_RECEIVER, RECEIVER_PORT_TX, RECEIVER_PORT_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
 
     // Let us now initialize the timer
     this->dataReceptionTimerHandle = xTimerCreate(
@@ -742,6 +750,11 @@ const char *getSignalStrengthLimitString(RFModuleSignalStrengthLimit strengthLim
 
 char *readStringUntil(char terminator, char *buffer, int bufferSize)
 {
+    if (buffer == NULL || bufferSize < 2)
+    {
+        ESP_LOGE("readStringUntil", "Invalid buffer (%p) or bufferSize (%d)", buffer, bufferSize);
+        return NULL;
+    }
 
     int index = 0;
     uint8_t data;
@@ -846,7 +859,7 @@ char *sendRFModuleQueryCommandAndGetResponse(const char *command, int expectedRe
     enterRFConfigMode();
 
     // Step 1: Read and discard the initial prompt (ends with ':')
-    uint8_t BUFFER_SIZE = 40;
+    int BUFFER_SIZE = 40;
     char *promptBuffer = (char *)malloc(BUFFER_SIZE * sizeof(char));
     if (promptBuffer == NULL)
     {
@@ -885,6 +898,14 @@ char *sendRFModuleQueryCommandAndGetResponse(const char *command, int expectedRe
     vTaskDelay(pdMS_TO_TICKS(5));
 
     // Step 3: Read response (ends with ':')
+    if (expectedResponseSize < 2 || expectedResponseSize > 256)
+    {
+        ESP_LOGE(LOCAL_TAG, "Invalid expectedResponseSize: %d", expectedResponseSize);
+        exitRFConfigMode();
+        rfModuleInConfigMode = false;
+        xSemaphoreGive(uartPortAccessMutex);
+        return NULL;
+    }
     BUFFER_SIZE = expectedResponseSize;
     char *responseBuffer = (char *)malloc(BUFFER_SIZE * sizeof(char));
     if (responseBuffer == NULL)
@@ -1005,7 +1026,7 @@ bool sendRFModuleConfigCommand(const char *command)
     enterRFConfigMode();
 
     // Step 1: Read and discard the initial prompt (ends with ':')
-    uint8_t BUFFER_SIZE = 40;
+    int BUFFER_SIZE = 40;
     char *promptBuffer = (char *)malloc(BUFFER_SIZE * sizeof(char));
     if (promptBuffer == NULL)
     {
@@ -1381,9 +1402,12 @@ void UartManager::setRFModuleHardwareID(uint16_t hardwareID)
 
     const char *LOCAL_TAG = "setRFModuleHardwareID()";
 
-    // TODO - Add validity checks for the hardwareID
-    if (hardwareID == 0xFFFF)
+    // Validate ID: reject invalid/broadcast values (0x0000 and 0xFFFF)
+    if (hardwareID == 0x0000 || hardwareID == 0xFFFF)
+    {
+        ESP_LOGE(LOCAL_TAG, "Rejected invalid HardwareID: 0x%04X", hardwareID);
         return;
+    }
 
     // Construct a command string to be sent to the RF module.
     char commandStr[10];
@@ -1402,9 +1426,12 @@ void UartManager::setRFModuleNetworkID(uint16_t networkID)
 
     const char *LOCAL_TAG = "setRFModuleNetworkID()";
 
-    // TODO - Add validity checks for the NetworkID
-    if (networkID == 0xFFFF)
+    // Validate ID: reject invalid/broadcast values (0x0000 and 0xFFFF)
+    if (networkID == 0x0000 || networkID == 0xFFFF)
+    {
+        ESP_LOGE(LOCAL_TAG, "Rejected invalid NetworkID: 0x%04X", networkID);
         return;
+    }
 
     // Construct a command string to be sent to the RF module.
     char commandStr[10];
@@ -1423,9 +1450,12 @@ void UartManager::setRFModuleDestinationID(uint16_t destinationID)
 
     const char *LOCAL_TAG = "setRFModuleNetworkID()";
 
-    // TODO - Add validity checks for the DestinationID
-    if (destinationID == 0xFFFF)
+    // Validate ID: reject invalid/broadcast values (0x0000 and 0xFFFF)
+    if (destinationID == 0x0000 || destinationID == 0xFFFF)
+    {
+        ESP_LOGE(LOCAL_TAG, "Rejected invalid DestinationID: 0x%04X", destinationID);
         return;
+    }
 
     // Construct a command string to be sent to the RF module.
     char commandStr[10];
@@ -1444,21 +1474,36 @@ void UartManager::setRFModule128bitEncryptionKey(char *encryptionKey)
 
     const char *LOCAL_TAG = "setRFModule128bitEncryptionKey()";
 
-    // TODO - Add validity checks for the encryption Key
-    int keyLength = strlen(encryptionKey);
-    if (keyLength != 32)
+    if (encryptionKey == NULL)
     {
-        ESP_LOGE(LOCAL_TAG, "Encryption key should be at least 32 characters long. Key length : %d", keyLength);
+        ESP_LOGE(LOCAL_TAG, "Encryption key pointer is NULL");
         return;
     }
 
-    for (int i = 0; i < keyLength; i++)
+    size_t keyLength = strnlen(encryptionKey, 33);
+    if (keyLength != 32)
     {
-        if (!isxdigit(encryptionKey[i]))
+        ESP_LOGE(LOCAL_TAG, "Encryption key must be exactly 32 hex characters (got %zu)", keyLength);
+        return;
+    }
+
+    bool allSame = true;
+    for (size_t i = 0; i < keyLength; i++)
+    {
+        if (!isxdigit((unsigned char)encryptionKey[i]))
         {
-            ESP_LOGE(LOCAL_TAG, "Encryption key should contain valid hex string. Invalid character found at index %d", i);
+            ESP_LOGE(LOCAL_TAG, "Encryption key contains non-hex character at index %zu", i);
             return;
         }
+        if (i > 0 && encryptionKey[i] != encryptionKey[0])
+        {
+            allSame = false;
+        }
+    }
+    if (allSame)
+    {
+        ESP_LOGE(LOCAL_TAG, "Rejected trivial all-identical-nibble encryption key");
+        return;
     }
 
     // Construct a command string to be sent to the RF module.

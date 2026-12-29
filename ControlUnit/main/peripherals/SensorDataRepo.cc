@@ -34,24 +34,28 @@ void SensorDataRepo::updateSensorData(SensorData *newSensorData) {
         this->lastUpdateTimestamp = esp_timer_get_time();
     }
 
+    SensorData updatedDataSnapshot = {};
+    SensorDataUpdatedCallback listenerCopy = nullptr;
     if (dataChanged && sensorDataUpdatedListener) {
-        SensorData updatedDataSnapshot; // Create a snapshot to pass to the callback
         updatedDataSnapshot.dataType = TYPE_SENSOR_DATA; // Assuming this is constant
         updatedDataSnapshot.sequenceNumber = this->sequenceNumber;
         updatedDataSnapshot.waterLevel = this->waterLevel;
         updatedDataSnapshot.temperatureCelsius = this->temperature;
         updatedDataSnapshot.humidity = this->humidity;
-        // Populate deviceID and checksum if the callback needs a full, valid SensorData object
-        esp_err_t ret = esp_read_mac(updatedDataSnapshot.deviceID, ESP_MAC_WIFI_STA);
-        if (ret != ESP_OK) {
-             ESP_LOGE(TAG, "Failed to get deviceID in updateSensorData callback context | %s", esp_err_to_name(ret));
-        }
-        updatedDataSnapshot.checksum = getChecksum(&updatedDataSnapshot); // Pass by pointer
-
-        sensorDataUpdatedListener(updatedDataSnapshot);
+        listenerCopy = this->sensorDataUpdatedListener;
     }
 
     xSemaphoreGive(this->dataAccessMutex);
+
+    if (listenerCopy) {
+        // Populate deviceID and checksum outside the mutex to prevent callback lock inversion
+        esp_err_t ret = esp_read_mac(updatedDataSnapshot.deviceID, ESP_MAC_WIFI_STA);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to get deviceID in updateSensorData callback context | %s", esp_err_to_name(ret));
+        }
+        updatedDataSnapshot.checksum = getChecksum(&updatedDataSnapshot); // Pass by pointer
+        listenerCopy(updatedDataSnapshot);
+    }
 }
 
 uint8_t SensorDataRepo::getChecksum(const SensorData* s_data_ptr) {
@@ -78,8 +82,9 @@ uint8_t SensorDataRepo::getChecksum(const SensorData* s_data_ptr) {
 uint8_t SensorDataRepo::getChecksum(char *buffer, size_t size)
 {
     uint8_t checksum = 0xFE;
-    for (int i = 0; i < size; i++)
-        checksum ^= buffer[i];
+    if (buffer == NULL) return checksum;
+    for (size_t i = 0; i < size; i++)
+        checksum ^= (uint8_t)buffer[i];
     return checksum;
 }
 
@@ -134,6 +139,9 @@ SensorDataRepo::SensorDataRepo() {
         ESP_LOGE(TAG, "FATAL: Failed to create sensor data mutex - thread safety compromised!");
         ESP_ERROR_CHECK(ESP_FAIL);  // Halt system - cannot continue safely without mutex
     }
+    this->waterLevel = 0;
+    this->temperature = 0;
+    this->humidity = 0;
     this->sequenceNumber = 0;
     this->lastUpdateTimestamp = 0;  // SAFETY FIX: Initialize to 0 (no data received yet)
 }

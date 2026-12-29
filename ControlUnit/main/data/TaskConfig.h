@@ -23,23 +23,29 @@
 
 /**
  * @brief LED indication task stack size
- * REBALANCED: Reduced from 1792 to 1536 bytes
- * Measured: 800 bytes used, HWM 992 bytes free (124% margin)
- * New allocation: 1536 bytes (800 used + 736 margin = 92% safety)
- * Savings: 256 bytes
+ * REBALANCED: Sized to 2048 bytes (2KB)
+ * Measured: 928 bytes used, HWM ~1120 bytes free (>50% safety margin)
  * Validates: Requirements 2.3
  */
-#define LED_TASK_STACK_SIZE_OPTIMIZED           1536
+#define LED_TASK_STACK_SIZE_OPTIMIZED           2048
 
 /**
  * @brief GPIO event handler task stack size
- * CRITICAL FIX: Massively over-provisioned, using only 48 bytes of 2304
- * Measured: 48 bytes used, HWM 2256 bytes free (4700% margin!)
- * New allocation: 512 bytes (48 used + 464 margin = 967% safety)
- * Savings: 1792 bytes → redistributed to critical network tasks
+ * Sized to 3072 bytes (PERIPHERAL_MANAGER_TASK_STACK_DEPTH)
+ * Measured: Up to 1796 bytes peak used during motor toggle button callbacks
+ * (invokes sensor repo queries, pump controller, NVS, buzzer, and MQTT event publishing)
+ * HWM margin: ~1276 bytes free (>40% safety margin)
  * Validates: Requirements 2.1
  */
-#define GPIO_EVENT_HANDLER_STACK_SIZE           512
+#define GPIO_EVENT_HANDLER_STACK_SIZE           3072
+
+/**
+ * @brief Scheduler task stack size
+ * Sized to 3072 bytes (SCHED_TASK_STACK_SIZE)
+ * Measured: 1584 bytes peak used during schedule evaluation, NVS, cJSON, and MQTT dispatch
+ * HWM margin: ~1488 bytes free (>45% safety margin)
+ */
+#define SCHED_TASK_STACK_SIZE_OPTIMIZED         3072
 
 /**
  * @brief UART receiver task stack size

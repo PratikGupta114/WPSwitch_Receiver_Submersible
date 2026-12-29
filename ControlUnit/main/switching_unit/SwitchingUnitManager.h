@@ -128,11 +128,12 @@ private:
 
     // Synchronization Mutexes & Semaphores
     SemaphoreHandle_t _txMutex;
+    SemaphoreHandle_t _transactionMutex;
     SemaphoreHandle_t _transactionSemaphore;
     switching_proto_frame_t _pendingResponse;
-    bool _waitingForResponse;
-    uint8_t _expectedResponseType;
-    uint8_t _expectedResponseId;
+    volatile bool _waitingForResponse;
+    volatile uint8_t _expectedResponseType;
+    volatile uint8_t _expectedResponseId;
 
     // Callbacks & Task Handles
     TaskHandle_t _uartRxTaskHandle;

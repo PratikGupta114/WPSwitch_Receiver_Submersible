@@ -25,6 +25,7 @@
 static uint32_t last_pulse_ms   = 0;
 static uint32_t last_cu_seen_ms = 0;
 static uint32_t last_cu_uart_ms = 0;
+static uint8_t  cu_uart_active  = 0;
 static volatile uint8_t  pulse_active    = 0;
 static uint8_t  cu_present      = 0;
 
@@ -34,6 +35,7 @@ void presence_init(void)
     last_pulse_ms   = millis();
     last_cu_seen_ms = millis();
     last_cu_uart_ms = 0;
+    cu_uart_active  = 0;
     cu_present      = 0;
     pulse_active    = 0;
 }
@@ -74,6 +76,10 @@ void presence_tick(void)
         cu_present = 1;
     }
 
+    if (cu_uart_active && (now - last_cu_uart_ms) >= 2000UL) {
+        cu_uart_active = 0;
+    }
+
     uint8_t is_present = presence_is_control_unit_present();
     /* Fire event on state change */
     if (is_present != was_present) {
@@ -83,7 +89,7 @@ void presence_tick(void)
 
 uint8_t presence_is_control_unit_present(void)
 {
-    if (last_cu_uart_ms != 0 && (millis() - last_cu_uart_ms) < 2000UL) {
+    if (cu_uart_active) {
         return 1;
     }
     return cu_present;
@@ -102,6 +108,7 @@ void presence_record_cu_seen(void)
 void presence_record_uart_active(void)
 {
     last_cu_uart_ms = millis();
+    cu_uart_active  = 1;
 }
 
 /* ---------------------------------------------------------------------------

@@ -266,7 +266,7 @@ private:
     // New private method declarations
     void processStallDetection();
     void handleLockoutExpired();  // Deferred lockout expiry handling
-    void startManualLockoutTimer(uint64_t currentTimestamp);                 // Helper to start the lockout
+    void startManualLockoutTimer(uint64_t currentTimestamp, uint32_t overrideDurationMs = 0);                 // Helper to start the lockout
     bool stopManualLockoutTimer();                                           // Helper to stop the lockout - returns true if lockout was active
     void syncPumpOnState(uint64_t currentTimestamp, PumpStartReason reason); // Sync pump ON state without hardware control
     void updateLockoutNVSStatus(bool active, uint64_t startTime = 0);        // Helper to update NVS lockout status

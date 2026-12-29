@@ -1,7 +1,7 @@
 # WPSwitch Receiver — Control Unit
 
 > **Project:** `WPSwitch_Receiver_Submersible / ControlUnit`  
-> **MCU:** ESP32 (ESP-IDF v5.x, FreeRTOS, C/C++)  
+> **MCU:** ESP32 (ESP-IDF v6.0.x, FreeRTOS, C/C++)  
 > **Build System:** CMake via `idf.py`  
 > **Role in System:** Upper tier of the two-tier Receiver Unit — cloud brain, UI, and supervisor
 
@@ -60,7 +60,7 @@ The ControlUnit was written from scratch to align with ESP-IDF best practices (E
 ## 3. ESP32 Target & Build System
 
 - **SoC:** ESP32 (dual-core Xtensa LX6)
-- **Framework:** ESP-IDF v5.x
+- **Framework:** ESP-IDF v6.0.x
 - **Build:** `idf.py build` / `idf.py flash monitor`
 - **Project name:** `ControlUnit` (set in root `CMakeLists.txt`)
 - **Custom partition table:** `partitions.csv` (OTA-aware layout)
@@ -118,7 +118,8 @@ The core state machine for automatic water-pump management:
 
 | File | Purpose |
 |---|---|
-| `PeripheralManager.cc` | Coordinates all local GPIO peripherals (buttons, LED, buzzer, 7-seg) |
+| `PeripheralManager.cc` | Coordinates all local GPIO peripherals (buttons, LED, buzzer, 7-seg with 4 kHz cache-safe `gptimer` software PWM) |
+| `DisplayBrightness.h` | Shared PWM duty mapping, atomic 32-bit display state packing, RGB scaling, and IST day/night auto-brightness schedule |
 | `UartManager.cc` | Manages UART2 (RF wireless, WIR-1186) for water-level sensor data |
 | `SensorDataRepo.cc` | In-memory repository for latest sensor readings (water level, temperature, humidity) |
 | `BuzzerControl.cc` | Buzzer tone patterns with PWM |
@@ -136,12 +137,15 @@ The core state machine for automatic water-pump management:
 | HTTPS Client | `https/HttpsClient.cc` | Firebase REST API calls |
 | OTA | `ota/otaManager.cc` | OTA firmware update via Firebase Cloud Functions |
 
-### 5.6 Storage & Utilities
+### 5.6 Storage, Scheduling & Utilities
 
 | Module | File | Purpose |
 |---|---|---|
-| NVS | `storage/nvsManager.cpp` | Non-volatile config: Wi-Fi credentials, device ID, pump settings |
-| Heap Monitor | `utils/HeapMonitor.cc` | Periodic free-heap logging/alerting |
+| NVS | `storage/nvsManager.cpp` | Non-volatile config: Wi-Fi credentials, device ID, pump settings, brightness (`seg_bright`/`rgb_bright`), schedules |
+| Schedule Manager | `schedule/ScheduleManager.cc` | Mutex-protected NVS pump schedules, MQTT sync, and `/schedule-config` RESTful CRUD |
+| System Task Manager | `utils/SystemTaskManager.cc` | Non-preemptive priority queue `[1..5]` with pump-running and water-level OTA safety interlocks |
+| Heap Monitor | `utils/HeapMonitor.cc` | Periodic free-heap and stack watermark logging |
+| Log Optimization | `utils/LogOpt.h` | Conditional compact logs under `CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED` |
 | Filters | `filters/` | Median + Kalman filters for water level sensor data |
 
 ### 5.7 LED Indication (`ledIndication/`, `ws2812/`)
@@ -161,7 +165,11 @@ Shared framing utilities for building/parsing binary frames (used by SwitchingUn
 |---|---|---|---|---|
 | `switching_unit_rx_task` | `MAX-2` | APP_CPU | 3072 B | UART1 byte-by-byte frame parser |
 | MQTT task (IDF internal) | 12 (Kconfig) | – | 8192 B | MQTT client |
-| OTA task | 8 (Kconfig) | – | 8192 B | Firmware update |
+| OTA task | 8 (Kconfig) | – | 6400 B | Firmware update (`esp_app_desc_t` reused to save ~512 B stack) |
+| `sched_task` | 5 | – | 3072 B | Schedule evaluation against RTC |
+| `PumpWorker` | 5 | APP_CPU | 3072 B | Deferred pump timer work (+768 B vs Monoblock for SwitchingUnit IPC) |
+| `gpioEventHandlerTask` | 10 | APP_CPU | 3072 B | Button events & Core 1 4 kHz display PWM `gptimer` init |
+| LED task | 5 | – | 2048 B | WS2812B patterns with runtime `global_brightness` scaling |
 | SNTP sync task | 25 (Kconfig) | – | 2560 B | NTP time synchronization |
 | WiFi reconnect task | 5 (Kconfig) | – | 2560 B | Station reconnection loop |
 

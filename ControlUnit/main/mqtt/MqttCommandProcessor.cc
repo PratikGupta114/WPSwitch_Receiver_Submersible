@@ -16,6 +16,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "cJSON.h"
+#include <cmath>
 #include <string.h>
 #include <algorithm>
 
@@ -432,14 +433,16 @@ static void processRequest(const MqttIncomingCmd* cmd) {
         return;
     }
 
-    // Extract request type
-    if (!cJSON_HasObjectItem(messageRoot, "type")) {
-        ESP_LOGE(TAG, "Request missing 'type' field");
+    // Extract request type with strict JSON type & range checking
+    cJSON* typeItem = cJSON_GetObjectItem(messageRoot, "type");
+    if (!cJSON_IsNumber(typeItem) || !std::isfinite(typeItem->valuedouble) ||
+        typeItem->valuedouble < 0.0 || typeItem->valuedouble > 255.0) {
+        ESP_LOGE(TAG, "Request missing or invalid numeric 'type' field");
         cJSON_Delete(messageRoot);
         return;
     }
 
-    uint8_t requestTypeNumber = (uint8_t)(cJSON_GetObjectItem(messageRoot, "type")->valueint);
+    uint8_t requestTypeNumber = static_cast<uint8_t>(typeItem->valuedouble);
     DeviceRequestType requestType = numberToDeviceRequestType(requestTypeNumber);
 
     if (requestType == REQUEST_TYPE_INVALID) {
@@ -485,19 +488,25 @@ static void processRequest(const MqttIncomingCmd* cmd) {
 
         size_t responseLen = strlen(response);
 
-        // WiFi scan and schedules use dynamic allocation (transfer ownership of response string)
+        // WiFi scan, schedules, full device config, and full device state use dynamic allocation (transfer ownership of response string)
         // All other requests use fixed buffer (copy and free response string)
-        if (requestType == REQUEST_TYPE_RECEIVER_WIFI_SCAN ||
-            requestType == REQUEST_TYPE_SCHEDULES ||
+        if (requestType == REQUEST_TYPE_RECEIVER_WIFI_SCAN || 
+            requestType == REQUEST_TYPE_SCHEDULES || 
             requestType == REQUEST_TYPE_FULL_DEVICE_CONFIG ||
             requestType == REQUEST_TYPE_FULL_DEVICE_STATE) {
             // Dynamic allocation: Transfer ownership of dynamically allocated response
             // The callback already allocated this memory, we just pass the pointer through
             if (responseLen >= MQTT_CMD_MAX_PAYLOAD_LEN) {
-                ESP_LOGW(TAG, "Dynamic response truncated from %zu to %d bytes",
-                         responseLen, MQTT_CMD_MAX_PAYLOAD_LEN - 1);
-                responseLen = MQTT_CMD_MAX_PAYLOAD_LEN - 1;
-                response[responseLen] = '\0';  // Truncate in place
+                ESP_LOGE(TAG, "Dynamic response too large (%zu >= %d bytes); sending valid error JSON instead of truncating",
+                         responseLen, MQTT_CMD_MAX_PAYLOAD_LEN);
+                free(response);
+                const char *errJson = "{\"status\":0,\"error\":\"response_too_large\"}";
+                size_t errLen = strlen(errJson);
+                memcpy(outResponse.fixedPayload, errJson, errLen + 1);
+                outResponse.usesDynamicPayload = false;
+                outResponse.payloadLen = (uint16_t)errLen;
+                MqttCommandProcessor::queueOutgoingResponse(&outResponse);
+                return;
             }
             
             outResponse.dynamicPayload = response;
@@ -508,20 +517,27 @@ static void processRequest(const MqttIncomingCmd* cmd) {
             
             // Queue the response - if this fails, we must free the memory
             if (MqttCommandProcessor::queueOutgoingResponse(&outResponse)) {
-                ESP_LOGI(TAG, "WiFi scan response queued: topic=%s, size=%zu", 
+                ESP_LOGI(TAG, "Dynamic response queued: topic=%s, size=%zu", 
                          outResponse.topic, responseLen);
                 // Success: ownership transferred to publisher task, don't free here
             } else {
                 // Queue failed: we still own the memory, must free it
                 free(outResponse.dynamicPayload);
-                ESP_LOGE(TAG, "Failed to queue WiFi scan response, memory freed");
+                ESP_LOGE(TAG, "Failed to queue dynamic response, memory freed");
             }
         } else {
             // Other requests: Copy to fixed buffer
             if (responseLen >= MQTT_CMD_FIXED_PAYLOAD_LEN) {
-                ESP_LOGW(TAG, "Response payload truncated from %zu to %d bytes",
-                         responseLen, MQTT_CMD_FIXED_PAYLOAD_LEN - 1);
-                responseLen = MQTT_CMD_FIXED_PAYLOAD_LEN - 1;
+                ESP_LOGE(TAG, "Response payload too large (%zu >= %d bytes); sending valid error JSON instead of truncating",
+                         responseLen, MQTT_CMD_FIXED_PAYLOAD_LEN);
+                free(response);
+                const char *errJson = "{\"status\":0,\"error\":\"response_too_large\"}";
+                size_t errLen = strlen(errJson);
+                memcpy(outResponse.fixedPayload, errJson, errLen + 1);
+                outResponse.usesDynamicPayload = false;
+                outResponse.payloadLen = (uint16_t)errLen;
+                MqttCommandProcessor::queueOutgoingResponse(&outResponse);
+                return;
             }
             
             memcpy(outResponse.fixedPayload, response, responseLen);
@@ -564,14 +580,16 @@ static void processCommand(const MqttIncomingCmd* cmd) {
         return;
     }
 
-    // Extract command type
-    if (!cJSON_HasObjectItem(messageRoot, "type")) {
-        ESP_LOGE(TAG, "Command missing 'type' field");
+    // Extract command type with strict JSON type & range checking
+    cJSON* typeItem = cJSON_GetObjectItem(messageRoot, "type");
+    if (!cJSON_IsNumber(typeItem) || !std::isfinite(typeItem->valuedouble) ||
+        typeItem->valuedouble < 0.0 || typeItem->valuedouble > 255.0) {
+        ESP_LOGE(TAG, "Command missing or invalid numeric 'type' field");
         cJSON_Delete(messageRoot);
         return;
     }
 
-    uint8_t commandTypeNumber = (uint8_t)(cJSON_GetObjectItem(messageRoot, "type")->valueint);
+    uint8_t commandTypeNumber = static_cast<uint8_t>(typeItem->valuedouble);
     DeviceCommandType commandType = numberToDeviceCommandType(commandTypeNumber);
 
     if (commandType == COMMAND_TYPE_INVALID) {
@@ -590,22 +608,36 @@ static void processCommand(const MqttIncomingCmd* cmd) {
         ESP_LOGI(TAG, "COMMAND received - Type=%d (%s) (cJSON payload)",
                  commandTypeNumber, deviceCommandTypeToString(commandType));
     } else if (cJSON_HasObjectItem(messageRoot, "valueType") && cJSON_HasObjectItem(messageRoot, "value")) {
-        valueType = (uint8_t)cJSON_GetObjectItem(messageRoot, "valueType")->valueint;
+        cJSON* valueTypeItem = cJSON_GetObjectItem(messageRoot, "valueType");
+        cJSON* valueItem = cJSON_GetObjectItem(messageRoot, "value");
+        if (!cJSON_IsNumber(valueTypeItem) || !cJSON_IsNumber(valueItem) ||
+            !std::isfinite(valueTypeItem->valuedouble) || !std::isfinite(valueItem->valuedouble) ||
+            valueTypeItem->valuedouble < 0.0 || valueTypeItem->valuedouble > 255.0) {
+            ESP_LOGE(TAG, "Invalid valueType or value JSON type");
+            cJSON_Delete(messageRoot);
+            return;
+        }
+        valueType = static_cast<uint8_t>(valueTypeItem->valuedouble);
 
         if (valueType == 0x01) {
             // Float value
             valuePtr = (uint32_t*)malloc(sizeof(uint32_t));
             if (valuePtr != NULL) {
-                float val = (float)cJSON_GetObjectItem(messageRoot, "value")->valuedouble;
+                float val = (float)valueItem->valuedouble;
                 memcpy(valuePtr, &val, sizeof(uint32_t));
                 ESP_LOGI(TAG, "COMMAND received - Type=%d (%s), ValueType=FLOAT, Value=%.2f",
                          commandTypeNumber, deviceCommandTypeToString(commandType), val);
             }
         } else if (valueType == 0x02) {
             // Integer value
+            if (valueItem->valuedouble < 0.0 || valueItem->valuedouble > 4294967295.0) {
+                ESP_LOGE(TAG, "Integer value out of uint32_t range: %.2f", valueItem->valuedouble);
+                cJSON_Delete(messageRoot);
+                return;
+            }
             valuePtr = (uint32_t*)malloc(sizeof(uint32_t));
             if (valuePtr != NULL) {
-                *valuePtr = (uint32_t)cJSON_GetObjectItem(messageRoot, "value")->valueint;
+                *valuePtr = static_cast<uint32_t>(valueItem->valuedouble);
                 ESP_LOGI(TAG, "COMMAND received - Type=%d (%s), ValueType=INTEGER, Value=%lu",
                          commandTypeNumber, deviceCommandTypeToString(commandType), *valuePtr);
             }
@@ -1062,6 +1094,12 @@ esp_err_t init(MQTT5Manager* mqttManager) {
     }
 
     s_mqttManager = mqttManager;
+
+    // Avoid recreating static queues/tasks on reconnect
+    if (s_tasksRunning && s_queuesInitialized) {
+        ESP_LOGI(TAG, "MqttCommandProcessor already initialized; updated MQTT manager pointer only");
+        return ESP_OK;
+    }
     
     // Initialize rate limiting
     initRateLimiting();
@@ -1164,40 +1202,11 @@ uint32_t getRespQueueFreeSlots() {
 }
 
 void shutdown() {
-    // Stop tasks first
+    // Keep static queue handles alive while static tasks continue waiting on them
     s_tasksRunning = false;
-
-    // Delete Command Processor Task if running
-    // Note: Static tasks cannot be deleted with vTaskDelete, but we can
-    // signal them to stop. For now, we just reset the handle.
-    // In a real implementation, we would signal the task to exit its loop.
-    if (s_cmdProcessorTaskHandle != NULL) {
-        // For static tasks, we cannot delete them, but we can reset the handle
-        // The task will continue running but will be orphaned
-        // In production, we would need a proper shutdown signal mechanism
-        ESP_LOGW(TAG, "Command Processor Task handle reset (static task cannot be deleted)");
-        s_cmdProcessorTaskHandle = NULL;
-    }
-
-    // Delete Publisher Task if running
-    if (s_publisherTaskHandle != NULL) {
-        ESP_LOGW(TAG, "Publisher Task handle reset (static task cannot be deleted)");
-        s_publisherTaskHandle = NULL;
-    }
-
-    // Reset rate limiting state
     resetRateLimitingForTest();
-    
-    // Reset queue state
-    // Note: Static queues don't need to be deleted, but we reset the handles
-    // and initialized flag to allow re-initialization
-    s_cmdQueue = NULL;
-    s_respQueue = NULL;
-    s_queuesInitialized = false;
-    
     s_mqttManager = NULL;
-    
-    ESP_LOGI(TAG, "MqttCommandProcessor shutdown");
+    ESP_LOGI(TAG, "MqttCommandProcessor paused (static queues/tasks retained safely)");
 }
 
 } // namespace MqttCommandProcessor

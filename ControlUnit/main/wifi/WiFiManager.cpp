@@ -2,10 +2,12 @@
 #include "esp_idf_version.h"
 #include "DynamicCredentialGenerator.h"
 #include "esp_log.h"
+#include "utils/LogOpt.h"
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "esp_mac.h"
 #include "nvs_flash.h"
+#include "nvs.h"
 #include "lwip/sockets.h"
 #include "lwip/apps/sntp.h"
 #include "lwip/ip4_addr.h"
@@ -222,8 +224,8 @@ void WiFiManager::stopReconnectTimer()
     // Stop reconnection timer if it's running
     if (this->reconnectTimer != NULL)
     {
-        xTimerStop(this->reconnectTimer, 0);
-        xTimerDelete(this->reconnectTimer, 0);
+        xTimerStop(this->reconnectTimer, portMAX_DELAY);
+        xTimerDelete(this->reconnectTimer, portMAX_DELAY);
         this->reconnectTimer = NULL;
         ESP_LOGI(TAG, "Reconnect timer stopped successfully");
     }
@@ -260,7 +262,6 @@ void wifiEventHandler(void *arg, esp_event_base_t eventBase, int32_t eventID, vo
         break;
     case WIFI_EVENT_STA_CONNECTED:
         ESP_LOGI(TAG, "wifiEventHandler recevied event : WIFI_EVENT_STA_CONNECTED");
-        wifiManager->stopReconnectTimer();
         break;
     case WIFI_EVENT_STA_DISCONNECTED:
     {
@@ -456,6 +457,7 @@ void ipEventHandler(void *arg, esp_event_base_t eventBase, int32_t eventID, void
 
         xEventGroupClearBits(wifiManager->wifiEventGroupHandle, WIFI_ACESS_POINT_DISCONNECTED_BIT);
         wifiManager->connectedToAp = true;
+        wifiManager->stopReconnectTimer();
         xEventGroupSetBits(wifiManager->wifiEventGroupHandle, WIFI_ACESS_POINT_CONNECTED_BIT);
 
         if (wifiManager->onAccessPointConnectedListener != NULL)
@@ -491,6 +493,7 @@ void ipEventHandler(void *arg, esp_event_base_t eventBase, int32_t eventID, void
                 wifiManager->onAccessPointDisconnectedListener(wifiManager->lastConnectedSSID, wifiManager->disconnectionReason);
             }
         }
+        wifiManager->startReconnectTimer();
     }
     break;
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
@@ -631,33 +634,51 @@ esp_err_t WiFiManager::start_wifi_as_ap()
     char ssid[32] = {0};
     char password[64] = {0};
 
+    // Prefer factory-provisioned per-device AP credentials from NVS ("prov" namespace, R-C6)
+    bool loadedProvisionedAp = false;
+    {
+        nvs_handle_t provHandle;
+        if (nvs_open("prov", NVS_READONLY, &provHandle) == ESP_OK)
+        {
+            size_t ssidLen = sizeof(ssid);
+            size_t passLen = sizeof(password);
+            if (nvs_get_str(provHandle, "ap_ssid", ssid, &ssidLen) == ESP_OK &&
+                nvs_get_str(provHandle, "ap_pass", password, &passLen) == ESP_OK &&
+                ssid[0] != '\0' && strlen(password) >= 8)
+            {
+                loadedProvisionedAp = true;
+                ESP_LOGI(TAG, "Using factory-provisioned per-device AP credentials (SSID: %s)", ssid);
+            }
+            nvs_close(provHandle);
+        }
+    }
+
+    if (!loadedProvisionedAp)
+    {
 #ifdef CONFIG_WIFI_USE_DYNAMIC_CREDENTIALS
-    // Generate dynamic credentials based on device MAC address
-    ESP_LOGI(TAG, "Generating dynamic AP credentials...");
-    
-    esp_err_t ret = DynamicCredentialGenerator::generateSSID(ssid, sizeof(ssid));
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Failed to generate dynamic SSID, using static fallback");
-        strncpy(ssid, WIFI_AP_SSID, sizeof(ssid) - 1);
-    }
-    
-    ret = DynamicCredentialGenerator::generatePassword(password, sizeof(password));
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Failed to generate dynamic password, using static fallback");
-        strncpy(password, WIFI_AP_PASSWORD, sizeof(password) - 1);
-    }
-    
-    ESP_LOGI(TAG, "Using dynamic AP credentials - SSID: %s", ssid);
+        // Legacy fallback for unprovisioned dev boards (migrate to per-device NVS before production)
+        ESP_LOGW(TAG, "No per-device AP creds in NVS('prov'); falling back to dynamic derivation (dev only)");
+        esp_err_t ret = DynamicCredentialGenerator::generateSSID(ssid, sizeof(ssid));
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to generate dynamic SSID, using static fallback");
+            strncpy(ssid, WIFI_AP_SSID, sizeof(ssid) - 1);
+        }
+        ret = DynamicCredentialGenerator::generatePassword(password, sizeof(password));
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to generate dynamic password, using static fallback");
+            strncpy(password, WIFI_AP_PASSWORD, sizeof(password) - 1);
+        }
+        ESP_LOGI(TAG, "Using dynamic AP credentials - SSID: %s", ssid);
 #else
-    // Use static credentials from configuration
-    strncpy(ssid, WIFI_AP_SSID, sizeof(ssid) - 1);
-    strncpy(password, WIFI_AP_PASSWORD, sizeof(password) - 1);
-    ESP_LOGI(TAG, "Using static AP credentials - SSID: %s", ssid);
+        strncpy(ssid, WIFI_AP_SSID, sizeof(ssid) - 1);
+        strncpy(password, WIFI_AP_PASSWORD, sizeof(password) - 1);
+        ESP_LOGI(TAG, "Using static AP credentials - SSID: %s", ssid);
 #endif
+    }
 
     // Configure Wifi Access Points
-    memcpy(accessPointConfiguration.ap.ssid, ssid, (strlen(ssid) + 1));
-    memcpy(accessPointConfiguration.ap.password, password, (strlen(password) + 1));
+    strlcpy((char *)accessPointConfiguration.ap.ssid, ssid, sizeof(accessPointConfiguration.ap.ssid));
+    strlcpy((char *)accessPointConfiguration.ap.password, password, sizeof(accessPointConfiguration.ap.password));
     accessPointConfiguration.ap.ssid_len = strlen(ssid);
 
     // Set the Wifi access point configuration
@@ -665,7 +686,7 @@ esp_err_t WiFiManager::start_wifi_as_ap()
     accessPointConfiguration.ap.ssid_hidden = WIFI_AP_SSID_HIDDEN;
     accessPointConfiguration.ap.max_connection = WIFI_AP_MAX_CONNECTIONS;
     accessPointConfiguration.ap.beacon_interval = WIFI_AP_BEACON_INTERVAL;
-    accessPointConfiguration.ap.authmode = WIFI_AUTH_WPA_WPA2_PSK;
+    accessPointConfiguration.ap.authmode = WIFI_AUTH_WPA2_PSK;
 
     // Now let's configure the DHCP Server and the network interface.
     esp_netif_ip_info_t accessPointIPInfo;
@@ -758,33 +779,51 @@ esp_err_t WiFiManager::start_wifi_as_apsta()
     char ssid[32] = {0};
     char password[64] = {0};
 
+    // Prefer factory-provisioned per-device AP credentials from NVS ("prov" namespace, R-C6)
+    bool loadedProvisionedAp = false;
+    {
+        nvs_handle_t provHandle;
+        if (nvs_open("prov", NVS_READONLY, &provHandle) == ESP_OK)
+        {
+            size_t ssidLen = sizeof(ssid);
+            size_t passLen = sizeof(password);
+            if (nvs_get_str(provHandle, "ap_ssid", ssid, &ssidLen) == ESP_OK &&
+                nvs_get_str(provHandle, "ap_pass", password, &passLen) == ESP_OK &&
+                ssid[0] != '\0' && strlen(password) >= 8)
+            {
+                loadedProvisionedAp = true;
+                ESP_LOGI(TAG, "Using factory-provisioned per-device AP credentials for APSTA (SSID: %s)", ssid);
+            }
+            nvs_close(provHandle);
+        }
+    }
+
+    if (!loadedProvisionedAp)
+    {
 #ifdef CONFIG_WIFI_USE_DYNAMIC_CREDENTIALS
-    // Generate dynamic credentials based on device MAC address
-    ESP_LOGI(TAG, "Generating dynamic AP credentials for APSTA mode...");
-    
-    esp_err_t ret = DynamicCredentialGenerator::generateSSID(ssid, sizeof(ssid));
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Failed to generate dynamic SSID, using static fallback");
-        strncpy(ssid, WIFI_AP_SSID, sizeof(ssid) - 1);
-    }
-    
-    ret = DynamicCredentialGenerator::generatePassword(password, sizeof(password));
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Failed to generate dynamic password, using static fallback");
-        strncpy(password, WIFI_AP_PASSWORD, sizeof(password) - 1);
-    }
-    
-    ESP_LOGI(TAG, "Using dynamic AP credentials - SSID: %s", ssid);
+        // Legacy fallback for unprovisioned dev boards (migrate to per-device NVS before production)
+        ESP_LOGW(TAG, "No per-device AP creds in NVS('prov'); falling back to dynamic derivation (dev only)");
+        esp_err_t ret = DynamicCredentialGenerator::generateSSID(ssid, sizeof(ssid));
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to generate dynamic SSID, using static fallback");
+            strncpy(ssid, WIFI_AP_SSID, sizeof(ssid) - 1);
+        }
+        ret = DynamicCredentialGenerator::generatePassword(password, sizeof(password));
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to generate dynamic password, using static fallback");
+            strncpy(password, WIFI_AP_PASSWORD, sizeof(password) - 1);
+        }
+        ESP_LOGI(TAG, "Using dynamic AP credentials - SSID: %s", ssid);
 #else
-    // Use static credentials from configuration
-    strncpy(ssid, WIFI_AP_SSID, sizeof(ssid) - 1);
-    strncpy(password, WIFI_AP_PASSWORD, sizeof(password) - 1);
-    ESP_LOGI(TAG, "Using static AP credentials - SSID: %s", ssid);
+        strncpy(ssid, WIFI_AP_SSID, sizeof(ssid) - 1);
+        strncpy(password, WIFI_AP_PASSWORD, sizeof(password) - 1);
+        ESP_LOGI(TAG, "Using static AP credentials - SSID: %s", ssid);
 #endif
+    }
 
     // Configure Wifi Access Points
-    memcpy(accessPointConfiguration.ap.ssid, ssid, (strlen(ssid) + 1));
-    memcpy(accessPointConfiguration.ap.password, password, (strlen(password) + 1));
+    strlcpy((char *)accessPointConfiguration.ap.ssid, ssid, sizeof(accessPointConfiguration.ap.ssid));
+    strlcpy((char *)accessPointConfiguration.ap.password, password, sizeof(accessPointConfiguration.ap.password));
     accessPointConfiguration.ap.ssid_len = strlen(ssid);
 
     // Set the Wifi access point configuration
@@ -792,7 +831,7 @@ esp_err_t WiFiManager::start_wifi_as_apsta()
     accessPointConfiguration.ap.ssid_hidden = WIFI_AP_SSID_HIDDEN;
     accessPointConfiguration.ap.max_connection = WIFI_AP_MAX_CONNECTIONS;
     accessPointConfiguration.ap.beacon_interval = WIFI_AP_BEACON_INTERVAL;
-    accessPointConfiguration.ap.authmode = WIFI_AUTH_WPA_WPA2_PSK;
+    accessPointConfiguration.ap.authmode = WIFI_AUTH_WPA2_PSK;
 
     // Now configure set the WiFi APSTA Configuration BEFORE configuring DHCP
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
@@ -854,6 +893,7 @@ esp_err_t WiFiManager::connect_to_ap(string ssid, string password)
     this->lastConnectedSSID = ssid;
     this->lastConnectedPassword = password;
 
+    esp_wifi_disconnect();
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     return esp_wifi_connect();
 }
@@ -986,24 +1026,29 @@ bool WiFiManager::connectToAccessPointSync(string ssid, string password)
         return false;
     }
 
+    // Clear stale event bits before attempting connection
+    xEventGroupClearBits(
+        this->wifiEventGroupHandle,
+        WIFI_ACESS_POINT_CONNECTED_BIT | WIFI_ACESS_POINT_CONNECT_FAILED_BIT | WIFI_ACESS_POINT_DISCONNECTED_BIT);
+
     if (this->connect_to_ap(ssid, password) != ESP_OK)
     {
         ESP_LOGE(TAG, "Failed to connect to Access Point");
         return false;
     }
 
-    // Wait for the WIFI_ACESS_POINT_CONNECTED_BIT | WIFI_ACESS_POINT_CONNECT_FAILED_BIT
+    // Wait for connection success, failure, or disconnect with a 15-second timeout
     EventBits_t waitBits = xEventGroupWaitBits(
         this->wifiEventGroupHandle,
-        WIFI_ACESS_POINT_CONNECTED_BIT | WIFI_ACESS_POINT_CONNECT_FAILED_BIT,
+        WIFI_ACESS_POINT_CONNECTED_BIT | WIFI_ACESS_POINT_CONNECT_FAILED_BIT | WIFI_ACESS_POINT_DISCONNECTED_BIT,
         pdTRUE,
         pdFALSE,
-        portMAX_DELAY);
+        pdMS_TO_TICKS(15000));
 
-    if ((waitBits & WIFI_ACESS_POINT_CONNECT_FAILED_BIT) != 0)
+    if ((waitBits & (WIFI_ACESS_POINT_CONNECT_FAILED_BIT | WIFI_ACESS_POINT_DISCONNECTED_BIT)) != 0 || waitBits == 0)
     {
-        // Failed to connect to the Access Point
-        ESP_LOGE(TAG, "Failed to connect to the access point");
+        // Failed to connect to the Access Point or timed out
+        ESP_LOGE(TAG, "Failed to connect to the access point (waitBits=0x%lx)", (unsigned long)waitBits);
         return false;
     }
     if ((waitBits & WIFI_ACESS_POINT_CONNECTED_BIT) != 0)
@@ -1330,6 +1375,9 @@ void timeSyncTask(void *pvParams)
             if (timeInfo.tm_year >= (2022 - 1900))
             {
                 synced = true;
+                ESP_LOGI(TAG, "SNTP Sync Success: %s", timeStr);
+
+#if !CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
                 ESP_LOGI(TAG, "=== SNTP SYNC SUCCESS ===");
                 ESP_LOGI(TAG, "  Attempt: %d/%d", attempt + 1, SNTP_SYNC_RETRY_COUNT);
                 ESP_LOGI(TAG, "  Synced Time: %s", timeStr);
@@ -1350,17 +1398,19 @@ void timeSyncTask(void *pvParams)
                 {
                     ESP_LOGI(TAG, "  Time Adjustment: No change (already synchronized)");
                 }
+#endif
 
                 // If RTC manager available, update external RTC as well
                 if (wifiManager->rtcManager != nullptr && wifiManager->rtcManager->isRTCConnected())
                 {
-                    ESP_LOGI(TAG, "DS1307 RTC: Updating external RTC with synced time...");
                     bool rtcUpdateSuccess = wifiManager->rtcManager->setTime(timeInfo);
                     
                     if (rtcUpdateSuccess)
                     {
+#if !CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
                         ESP_LOGI(TAG, "DS1307 RTC: UPDATE SUCCESS");
                         ESP_LOGI(TAG, "  RTC Time Set: %s", timeStr);
+#endif
                         
                         // Verify the RTC was updated correctly by reading it back
                         struct tm rtcTimeInfo = {};
@@ -1368,46 +1418,28 @@ void timeSyncTask(void *pvParams)
                         {
                             char rtcTimeStr[32];
                             strftime(rtcTimeStr, sizeof(rtcTimeStr), "%Y-%m-%d %H:%M:%S", &rtcTimeInfo);
+#if !CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
                             ESP_LOGI(TAG, "  RTC Verification: %s", rtcTimeStr);
+#endif
                             
                             // Check if times match (within 2 seconds tolerance)
                             time_t rtcTime = mktime(&rtcTimeInfo);
                             long timeDiff = (long)(now - rtcTime);
-                            if (labs(timeDiff) <= 2)
-                            {
-                                ESP_LOGI(TAG, "  RTC Verification: PASSED (time matches within 2 seconds)");
-                            }
-                            else
+                            if (labs(timeDiff) > 2)
                             {
                                 ESP_LOGW(TAG, "  RTC Verification: WARNING (time difference: %ld seconds)", 
                                          timeDiff);
                             }
                         }
-                        else
-                        {
-                            ESP_LOGW(TAG, "  RTC Verification: Could not read back RTC time");
-                        }
                     }
                     else
                     {
                         ESP_LOGE(TAG, "DS1307 RTC: UPDATE FAILED");
-                        ESP_LOGE(TAG, "  Failed to write time to external RTC");
-                        ESP_LOGE(TAG, "  RTC may be disconnected or malfunctioning");
                     }
                 }
-                else
-                {
-                    if (wifiManager->rtcManager == nullptr)
-                    {
-                        ESP_LOGW(TAG, "DS1307 RTC: RTC Manager not initialized, skipping RTC update");
-                    }
-                    else if (!wifiManager->rtcManager->isRTCConnected())
-                    {
-                        ESP_LOGW(TAG, "DS1307 RTC: RTC not connected, skipping RTC update");
-                        ESP_LOGW(TAG, "  Check I2C connections and RTC hardware");
-                    }
-                }
+#if !CONFIG_LOG_MESSAGE_OPTIMIZATION_ENABLED
                 ESP_LOGI(TAG, "=== SNTP SYNC COMPLETE ===");
+#endif
                 break;
             }
             else

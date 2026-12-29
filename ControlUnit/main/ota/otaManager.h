@@ -7,6 +7,7 @@
 #include "freertos/timers.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 #include "sdkconfig.h"
 #include "../secrets.h"
 
@@ -57,6 +58,8 @@ private:
     bool otaUpdateRunning = false;
     char *otaWriteDataBuffer = NULL;
     char *deviceID = NULL;  // Device ID for OTA endpoint authentication
+    SemaphoreHandle_t deviceIdMutex = NULL;
+    char *copyDeviceID();
 
     function<bool()> onNewUpdateAvailableListener = NULL;
     function<void(const char* currentVersion, const char* newVersion)> onOTAUpdateStartedListener = NULL;
@@ -71,7 +74,7 @@ private:
     // Store new version name for event publishing
     char* newVersionName = NULL;
 
-    uint32_t getVersionNumberFromString(char *versionStringPtr);
+    uint32_t getVersionNumberFromString(const char *versionStringPtr);
     friend void otaTimerCallback(TimerHandle_t xTimer);
     friend void otaTask(void *params);
     void abortOTA(const char* errorReason = NULL);

@@ -5,6 +5,8 @@
 #include "esp_err.h"
 #include "driver/i2c_master.h"
 #include "driver/gpio.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "PeripheralManager.h"
 
 // DS1307 RTC I2C configuration
@@ -19,7 +21,9 @@ private:
     bool i2cInitialized;
     i2c_master_bus_handle_t bus_handle;
     i2c_master_dev_handle_t dev_handle;
+    SemaphoreHandle_t i2cMutex;
 
+    static bool isValidBcd(uint8_t val);
     static uint8_t bcd2bin(uint8_t val);
     static uint8_t bin2bcd(uint8_t val);
 

@@ -2,6 +2,7 @@
 #include "UartProtocol.h"
 #include "esp_log.h"
 #include "esp_random.h"
+#include "mbedtls/platform_util.h"
 #include <string.h>
 
 static const char *TAG = "UartCrypto";
@@ -81,35 +82,42 @@ esp_err_t uart_crypto_compute_shared_secret(UartCryptoContext *ctx,
         return ESP_FAIL;
     }
 
-    // Hash the shared secret with SHA-256 to derive the AES key
-    uint8_t hash[32];
-    size_t hash_len = 0;
-    status = psa_hash_compute(
-        PSA_ALG_SHA_256,
-        shared_secret, shared_secret_len,
-        hash, sizeof(hash),
-        &hash_len
-    );
+    // Derive AES-128 session key via HKDF-SHA256 instead of raw truncated SHA-256
+    uint8_t derived_key[AES_KEY_SIZE];
+    static const uint8_t hkdf_info[] = "wpswitch-uart-aes128-v1";
+    psa_key_derivation_operation_t kdf = PSA_KEY_DERIVATION_OPERATION_INIT;
+    status = psa_key_derivation_setup(&kdf, PSA_ALG_HKDF(PSA_ALG_SHA_256));
+    if (status == PSA_SUCCESS) {
+        status = psa_key_derivation_input_bytes(&kdf, PSA_KEY_DERIVATION_INPUT_SECRET, shared_secret, shared_secret_len);
+    }
+    if (status == PSA_SUCCESS) {
+        status = psa_key_derivation_input_bytes(&kdf, PSA_KEY_DERIVATION_INPUT_INFO, hkdf_info, sizeof(hkdf_info) - 1);
+    }
+    if (status == PSA_SUCCESS) {
+        status = psa_key_derivation_output_bytes(&kdf, derived_key, sizeof(derived_key));
+    }
+    psa_key_derivation_abort(&kdf);
 
-    // Securely wipe shared secret from memory
-    memset(shared_secret, 0, sizeof(shared_secret));
+    // Securely wipe shared secret from memory (not optimizable away)
+    mbedtls_platform_zeroize(shared_secret, sizeof(shared_secret));
 
     if (status != PSA_SUCCESS) {
-        ESP_LOGE(TAG, "psa_hash_compute failed: %d", status);
+        mbedtls_platform_zeroize(derived_key, sizeof(derived_key));
+        ESP_LOGE(TAG, "HKDF-SHA256 key derivation failed: %d", status);
         return ESP_FAIL;
     }
 
-    // Import derived AES-128 key into the PSA keystore (take first 16 bytes of the hash)
+    // Import derived AES-128 key into the PSA keystore
     psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
     psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
     psa_set_key_bits(&attributes, 128);
     psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_ENCRYPT | PSA_KEY_USAGE_DECRYPT);
     psa_set_key_algorithm(&attributes, PSA_ALG_CBC_NO_PADDING);
 
-    status = psa_import_key(&attributes, hash, AES_KEY_SIZE, &ctx->aes_key_id);
+    status = psa_import_key(&attributes, derived_key, sizeof(derived_key), &ctx->aes_key_id);
 
-    // Securely wipe hash from memory
-    memset(hash, 0, sizeof(hash));
+    // Securely wipe derived key from memory
+    mbedtls_platform_zeroize(derived_key, sizeof(derived_key));
 
     if (status != PSA_SUCCESS) {
         ESP_LOGE(TAG, "Failed to import derived AES key: %d", status);
@@ -174,6 +182,7 @@ esp_err_t uart_crypto_encrypt(UartCryptoContext *ctx,
 
     size_t out_len = 0;
     status = psa_cipher_update(&operation, padded_plaintext, padded_len, ciphertext, padded_len, &out_len);
+    mbedtls_platform_zeroize(padded_plaintext, sizeof(padded_plaintext));
     if (status != PSA_SUCCESS) {
         ESP_LOGE(TAG, "psa_cipher_update failed: %d", status);
         psa_cipher_abort(&operation);
@@ -200,7 +209,7 @@ esp_err_t uart_crypto_decrypt(UartCryptoContext *ctx,
         return ESP_ERR_INVALID_ARG;
     }
 
-    if (ciphertext_len % AES_BLOCK_SIZE != 0) {
+    if (ciphertext_len == 0 || ciphertext_len % AES_BLOCK_SIZE != 0) {
         ESP_LOGE(TAG, "Invalid ciphertext length: %d", ciphertext_len);
         return ESP_ERR_INVALID_SIZE;
     }
@@ -237,11 +246,22 @@ esp_err_t uart_crypto_decrypt(UartCryptoContext *ctx,
     }
 
     size_t total_decrypted = out_len + final_len;
+    if (total_decrypted == 0 || total_decrypted > ciphertext_len || (total_decrypted % AES_BLOCK_SIZE) != 0) {
+        mbedtls_platform_zeroize(plaintext, ciphertext_len);
+        ESP_LOGE(TAG, "Invalid decrypted length: %zu", total_decrypted);
+        return ESP_FAIL;
+    }
 
-    // Remove PKCS#7 padding
+    // Remove PKCS#7 padding with full constant-time verification over the last block
     uint8_t padding_value = plaintext[total_decrypted - 1];
-    if (padding_value > AES_BLOCK_SIZE || padding_value == 0) {
-        ESP_LOGE(TAG, "Invalid padding: %d", padding_value);
+    uint8_t bad = (padding_value == 0 || padding_value > AES_BLOCK_SIZE || padding_value > total_decrypted) ? 1 : 0;
+    for (size_t i = 0; i < AES_BLOCK_SIZE; ++i) {
+        uint8_t is_pad_byte = (i < padding_value) ? 1 : 0;
+        bad |= is_pad_byte & (plaintext[total_decrypted - 1 - i] ^ padding_value);
+    }
+    if (bad != 0) {
+        mbedtls_platform_zeroize(plaintext, total_decrypted);
+        ESP_LOGE(TAG, "Invalid PKCS#7 padding");
         return ESP_FAIL;
     }
 
@@ -261,6 +281,6 @@ void uart_crypto_deinit(UartCryptoContext *ctx) {
         psa_destroy_key(ctx->aes_key_id);
     }
     
-    memset(ctx, 0, sizeof(UartCryptoContext));
+    mbedtls_platform_zeroize(ctx, sizeof(UartCryptoContext));
     ESP_LOGI(TAG, "Crypto context deinitialized");
 }
