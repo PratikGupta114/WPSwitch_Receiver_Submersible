@@ -258,12 +258,11 @@ private:
     static constexpr uint32_t NOTIFY_STALL_CHECK = (1 << 0);
     static constexpr uint32_t NOTIFY_LOCKOUT_EXPIRED = (1 << 1);
     
-    // Race condition prevention for pump start/stop operations
-    // Prevents double buzzer tune and duplicate shutdown/events across concurrent tasks
-    static volatile bool _pumpStartInProgress;
-    static portMUX_TYPE _pumpStartSpinlock;
-    static volatile bool _pumpStopInProgress;
-    static portMUX_TYPE _pumpStopSpinlock;
+    // Shared atomic transition guard for both pump ON and pump OFF operations.
+    // Treats "3 buzzer beeps -> relay switch -> state/event completion" as one indivisible action
+    // so redundant or conflicting concurrent calls are ignored until the first finishes.
+    static volatile bool _pumpTransitionInProgress;
+    static portMUX_TYPE _pumpTransitionSpinlock;
 
     // New private method declarations
     void processStallDetection();

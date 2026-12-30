@@ -22,11 +22,9 @@
 // NVS key max length is 15 chars - using "lockout_en" (10 chars)
 const char* PumpController::NVS_KEY_LOCKOUT_FEATURE_ENABLED = "lockout_en";
 
-// Static member initialization for pump start/stop race condition prevention
-volatile bool PumpController::_pumpStartInProgress = false;
-portMUX_TYPE PumpController::_pumpStartSpinlock = portMUX_INITIALIZER_UNLOCKED;
-volatile bool PumpController::_pumpStopInProgress = false;
-portMUX_TYPE PumpController::_pumpStopSpinlock = portMUX_INITIALIZER_UNLOCKED;
+// Shared atomic transition guard for pump ON/OFF ("3 beeps -> relay switch")
+volatile bool PumpController::_pumpTransitionInProgress = false;
+portMUX_TYPE PumpController::_pumpTransitionSpinlock = portMUX_INITIALIZER_UNLOCKED;
 
 // Constructor
 PumpController::PumpController(PeripheralManager &peripheralManager,
@@ -634,27 +632,26 @@ void PumpController::turnWaterPumpOn(uint64_t currentTimestamp, PumpStartReason 
     // Check pump state first (outside critical section to avoid calling methods in critical section)
     bool pumpIsOff = (periphManager.getCurrentMotorState() == OFF);
     
-    // Atomically check and set the "start in progress" flag to prevent race condition
-    // This prevents multiple tasks from starting the pump simultaneously (double buzzer issue)
-    portENTER_CRITICAL(&_pumpStartSpinlock);
-    bool startAlreadyInProgress = _pumpStartInProgress;
-    if (pumpIsOff && !startAlreadyInProgress) {
-        _pumpStartInProgress = true;  // Claim exclusive access to start operation
+    // Atomically claim exclusive access for the full ON transition (3 beeps -> relay ON -> setup)
+    // This ignores both redundant ON calls and conflicting OFF calls until this sequence completes.
+    portENTER_CRITICAL(&_pumpTransitionSpinlock);
+    bool transitionAlreadyInProgress = _pumpTransitionInProgress;
+    if (pumpIsOff && !transitionAlreadyInProgress) {
+        _pumpTransitionInProgress = true;
     }
-    portEXIT_CRITICAL(&_pumpStartSpinlock);
+    portEXIT_CRITICAL(&_pumpTransitionSpinlock);
     
-    // Check if we can proceed with pump start
+    if (transitionAlreadyInProgress) {
+        ESP_LOGW(TAG, "=== WATER PUMP ON SKIPPED ===");
+        ESP_LOGW(TAG, "  Pump transition already in progress by another task");
+        ESP_LOGW(TAG, "  No action taken (atomic tune + relay sequence)");
+        return;
+    }
+    
     if (!pumpIsOff) {
         ESP_LOGW(TAG, "=== WATER PUMP ON SKIPPED ===");
         ESP_LOGW(TAG, "  Pump is already ON");
         ESP_LOGW(TAG, "  No action taken");
-        return;
-    }
-    
-    if (startAlreadyInProgress) {
-        ESP_LOGW(TAG, "=== WATER PUMP ON SKIPPED ===");
-        ESP_LOGW(TAG, "  Pump start already in progress by another task");
-        ESP_LOGW(TAG, "  No action taken (prevents double buzzer)");
         return;
     }
     
@@ -705,10 +702,10 @@ void PumpController::turnWaterPumpOn(uint64_t currentTimestamp, PumpStartReason 
             }
         }
         
-        // Clear the "start in progress" flag
-        portENTER_CRITICAL(&_pumpStartSpinlock);
-        _pumpStartInProgress = false;
-        portEXIT_CRITICAL(&_pumpStartSpinlock);
+        // Clear the atomic transition flag on failed start
+        portENTER_CRITICAL(&_pumpTransitionSpinlock);
+        _pumpTransitionInProgress = false;
+        portEXIT_CRITICAL(&_pumpTransitionSpinlock);
         return;
     }
     
@@ -939,10 +936,10 @@ void PumpController::turnWaterPumpOn(uint64_t currentTimestamp, PumpStartReason 
         ESP_LOGI(TAG, "  Monitoring: ACTIVE");
 #endif
         
-        // Clear the "start in progress" flag now that startup is complete
-        portENTER_CRITICAL(&_pumpStartSpinlock);
-        _pumpStartInProgress = false;
-        portEXIT_CRITICAL(&_pumpStartSpinlock);
+        // Clear the atomic transition flag now that the ON sequence is complete
+        portENTER_CRITICAL(&_pumpTransitionSpinlock);
+        _pumpTransitionInProgress = false;
+        portEXIT_CRITICAL(&_pumpTransitionSpinlock);
 }
 
 void PumpController::turnWaterPumpOff(uint64_t currentTimestamp, PumpStopReason reason)
@@ -955,29 +952,29 @@ void PumpController::turnWaterPumpOff(uint64_t currentTimestamp, PumpStopReason 
     ESP_LOGI(TAG, "  Current Pump State: %s", pumpIsOn ? "ON" : "OFF");
     ESP_LOGI(TAG, "  Recalibration Mode: %s", isRecalibrationModeActive ? "ACTIVE" : "INACTIVE");
 
-    // Atomically check and set the "stop in progress" flag to prevent race condition
-    // (e.g., PumpController high-level stop vs ScheduleManager target-reached stop)
-    portENTER_CRITICAL(&_pumpStopSpinlock);
-    bool stopAlreadyInProgress = _pumpStopInProgress;
-    if (pumpIsOn && !stopAlreadyInProgress)
+    // Atomically claim exclusive access for the full OFF transition (3 beeps -> relay OFF -> cleanup)
+    // This ignores both redundant OFF calls and conflicting ON calls until this sequence completes.
+    portENTER_CRITICAL(&_pumpTransitionSpinlock);
+    bool transitionAlreadyInProgress = _pumpTransitionInProgress;
+    if (pumpIsOn && !transitionAlreadyInProgress)
     {
-        _pumpStopInProgress = true;
+        _pumpTransitionInProgress = true;
     }
-    portEXIT_CRITICAL(&_pumpStopSpinlock);
+    portEXIT_CRITICAL(&_pumpTransitionSpinlock);
+
+    if (transitionAlreadyInProgress)
+    {
+        ESP_LOGW(TAG, "=== WATER PUMP OFF SKIPPED ===");
+        ESP_LOGW(TAG, "  Pump transition already in progress by another task");
+        ESP_LOGW(TAG, "  No action taken (atomic tune + relay sequence)");
+        return;
+    }
 
     if (!pumpIsOn)
     {
         ESP_LOGW(TAG, "=== WATER PUMP OFF SKIPPED ===");
         ESP_LOGW(TAG, "  Pump is already OFF");
         ESP_LOGW(TAG, "  No action taken");
-        return;
-    }
-
-    if (stopAlreadyInProgress)
-    {
-        ESP_LOGW(TAG, "=== WATER PUMP OFF SKIPPED ===");
-        ESP_LOGW(TAG, "  Pump stop already in progress by another task");
-        ESP_LOGW(TAG, "  No action taken (prevents double buzzer and duplicate events)");
         return;
     }
 
@@ -1025,7 +1022,9 @@ void PumpController::turnWaterPumpOff(uint64_t currentTimestamp, PumpStopReason 
             }
         }
 
-        // Deactivate pump via Switching Unit immediately before blocking buzzer tune
+        // Atomic OFF sequence: play all 3 buzzer beeps FIRST, then deactivate pump via Switching Unit.
+        // _pumpTransitionInProgress remains held so concurrent ON/OFF calls are ignored.
+        buzzControl.playMotorOFFTune();
         esp_err_t offErr = switchingUnit.sendPumpOff();
         if (offErr == ESP_ERR_NOT_ALLOWED)
         {
@@ -1437,22 +1436,15 @@ void PumpController::turnWaterPumpOff(uint64_t currentTimestamp, PumpStopReason 
             }
         }
         
-        // Play OFF confirmation tune only if deactivation succeeded, after NVS save and event publish,
-        // while _pumpStopInProgress remains held so concurrent callers cannot overlap the tune.
-        if (offErr == ESP_OK)
-        {
-            buzzControl.playMotorOFFTune();
-        }
-
         ESP_LOGI(TAG, "=== WATER PUMP OFF COMPLETE ===");
         ESP_LOGI(TAG, "  Pump successfully stopped");
         ESP_LOGI(TAG, "  Final State: OFF");
     }
 
-    // Clear the "stop in progress" flag now that shutdown is complete
-    portENTER_CRITICAL(&_pumpStopSpinlock);
-    _pumpStopInProgress = false;
-    portEXIT_CRITICAL(&_pumpStopSpinlock);
+    // Clear the atomic transition flag now that shutdown is complete
+    portENTER_CRITICAL(&_pumpTransitionSpinlock);
+    _pumpTransitionInProgress = false;
+    portEXIT_CRITICAL(&_pumpTransitionSpinlock);
 }
 
 void PumpController::handleWaterLevelChange(uint8_t newWaterLevel, uint8_t previousWaterLevel, uint64_t currentTimestamp)
